@@ -37,7 +37,7 @@ class UpdateService {
   /// changelog already display?"; everything before the colon is the
   /// associated release version.
   static const String latestChangelog =
-      '2.1.0+14:28 - Label scanner default ab PK aur RT ke liye alag\n- Settings > Capture & QC: "Label scanner - PK" aur "Label scanner - RT", har ek Barcode ya OCR\n- Pehle ka ek hi setting dono mode mein chalta rahega jab tak alag na chuno';
+      '2.1.0+14:29 - Drafts: ab har video ka apna alag draft card\n- Pehle kayi drafts ek hi card mein jud jaate the (sirf latest dikhta tha); ab har recording alag dikhti hai aur count sahi aata hai\n- Photos apni video se jodi jaati hain (PK: video se pehle ki, RT: video ke baad ki)';
 
   static const _kLastSeenPatchKey = 'shorebird_last_seen_patch_v1';
   static const _kLastSeenBuildKey = 'shorebird_last_seen_build_v1';
