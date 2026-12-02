@@ -169,27 +169,44 @@ void main() {
     });
   });
 
-  // Sir, 2026-11-09: Settings > Capture & QC > Default label scanner. Only the
-  // OCR side can be opened here — the barcode reader's plugin is absent in a
-  // test — which is the side that proves the setting is read at all (the
-  // built-in default is barcode).
+  // Sir, 2026-11-09 / 2026-12-02: Settings > Capture & QC > Label scanner,
+  // chosen separately for PK and RT. Only the OCR side can be opened here -
+  // the barcode reader's plugin is absent in a test - which is the side that
+  // proves the setting is read at all (the built-in default is barcode).
   group('default label scanner setting', () {
-    for (final mode in CaptureMode.values) {
-      testWidgets('a TEXT default opens ${mode.name.toUpperCase()} on OCR with no argument',
-          (tester) async {
-        SharedPreferences.setMockInitialValues({'default_scan_method': 'text'});
-        tester.view.physicalSize = const Size(1080, 2340);
-        tester.view.devicePixelRatio = 3;
-        addTearDown(tester.view.reset);
-        await tester.pumpWidget(MaterialApp(
-          theme: buildRfTheme(),
-          home: BarcodeSavePopup(mode: mode),
-        ));
-        await tester.pump(const Duration(milliseconds: 200));
-
-        expect(find.text('TEXT (OCR)'), findsOneWidget);
-        expect(find.text('SCAN'), findsOneWidget, reason: 'the OCR controls row is up');
-      });
+    Future<void> openWith(WidgetTester tester, CaptureMode mode, Map<String, Object> prefs) async {
+      SharedPreferences.setMockInitialValues(prefs);
+      tester.view.physicalSize = const Size(1080, 2340);
+      tester.view.devicePixelRatio = 3;
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(MaterialApp(
+        theme: buildRfTheme(),
+        home: BarcodeSavePopup(mode: mode),
+      ));
+      await tester.pump(const Duration(milliseconds: 200));
     }
+
+    void expectOcr() {
+      expect(find.text('TEXT (OCR)'), findsOneWidget);
+      expect(find.text('SCAN'), findsOneWidget, reason: 'the OCR controls row is up');
+    }
+
+    testWidgets('PK follows its own setting', (tester) async {
+      await openWith(tester, CaptureMode.pk, {'default_scan_method_pk': 'text'});
+      expectOcr();
+    });
+
+    testWidgets('RT follows its own setting', (tester) async {
+      await openWith(tester, CaptureMode.rt, {'default_scan_method_rt': 'text'});
+      expectOcr();
+    });
+
+    testWidgets('the earlier single setting still opens both modes on OCR', (tester) async {
+      for (final mode in CaptureMode.values) {
+        await openWith(tester, mode, {'default_scan_method': 'text'});
+        expectOcr();
+        await tester.pumpWidget(const SizedBox());
+      }
+    });
   });
 }

@@ -279,7 +279,7 @@ class _BarcodeSavePopupState extends State<BarcodeSavePopup> {
 
   Future<void> _loadLabelSettings() async {
     if (widget.startInBarcodeMode == null) {
-      final method = await CameraSettingsService.getDefaultScanMethod();
+      final method = await CameraSettingsService.getDefaultScanMethodForMode(widget.mode);
       _barcodeMode = method == LabelScanMethod.barcode;
     }
     _autoLabelScan = await CameraSettingsService.getAutoLabelScanForMode(widget.mode);

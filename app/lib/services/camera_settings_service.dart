@@ -132,21 +132,32 @@ class CameraSettingsService {
     await prefs.setBool(_autoScanModeKey(mode), val);
   }
 
-  // --- Default label scanner (Sir, 2026-11-09): which scanner the label
-  // screen opens on, for PK and RT. The BARCODE | TEXT switch on that screen
-  // still changes it for the label in hand; this only sets where it starts.
-  static const String _scanMethodKey = 'default_scan_method';
+  // --- Default label scanner (Sir, 2026-11-09; per mode since 2026-12-02):
+  // which scanner the label screen opens on, chosen separately for PK and RT.
+  // The BARCODE | TEXT switch on that screen still changes it for the label
+  // in hand; this only sets where it starts.
+  //
+  // The first version was one global value (`default_scan_method`). A mode
+  // that has not been set yet falls back to it, so whoever chose OCR before
+  // keeps OCR for both modes until they pick again; the legacy key is only
+  // read, never written.
+  static const String _scanMethodLegacyKey = 'default_scan_method';
+  static String _scanMethodKey(CaptureMode mode) =>
+      mode == CaptureMode.pk ? 'default_scan_method_pk' : 'default_scan_method_rt';
 
-  static Future<LabelScanMethod> getDefaultScanMethod() async {
+  static LabelScanMethod _parseScanMethod(String? name) =>
+      name == LabelScanMethod.text.name ? LabelScanMethod.text : LabelScanMethod.barcode;
+
+  static Future<LabelScanMethod> getDefaultScanMethodForMode(CaptureMode mode) async {
     final prefs = await SharedPreferences.getInstance();
-    return prefs.getString(_scanMethodKey) == LabelScanMethod.text.name
-        ? LabelScanMethod.text
-        : LabelScanMethod.barcode;
+    final key = _scanMethodKey(mode);
+    if (prefs.containsKey(key)) return _parseScanMethod(prefs.getString(key));
+    return _parseScanMethod(prefs.getString(_scanMethodLegacyKey));
   }
 
-  static Future<void> setDefaultScanMethod(LabelScanMethod method) async {
+  static Future<void> setDefaultScanMethodForMode(CaptureMode mode, LabelScanMethod method) async {
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(_scanMethodKey, method.name);
+    await prefs.setString(_scanMethodKey(mode), method.name);
   }
 
   // --- Delay before auto-scan fires (was hardcoded 900ms) ---
@@ -278,7 +289,9 @@ class CameraSettingsService {
     await prefs.remove('auto_label_scan_pk');
     await prefs.remove('auto_label_scan_rt');
     await prefs.remove('auto_scan_delay_ms');
-    await prefs.remove(_scanMethodKey);
+    await prefs.remove(_scanMethodLegacyKey);
+    await prefs.remove(_scanMethodKey(CaptureMode.pk));
+    await prefs.remove(_scanMethodKey(CaptureMode.rt));
     await prefs.remove('auto_label_save');
     await prefs.remove('claim_photo_countdown');
     await prefs.remove('mandatory_return_images');

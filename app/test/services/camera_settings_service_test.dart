@@ -1,4 +1,5 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:repairfully_camera/models/capture_session.dart';
 import 'package:repairfully_camera/services/camera_settings_service.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -13,27 +14,46 @@ void main() {
     expect(await CameraSettingsService.getClaimPhotoCountdown(), !initial);
   });
 
-  group('default label scanner (Sir, 2026-11-09)', () {
-    test('is the barcode reader until Sir changes it', () async {
-      expect(await CameraSettingsService.getDefaultScanMethod(), LabelScanMethod.barcode);
+  group('default label scanner, per mode (Sir, 2026-12-02)', () {
+    test('is the barcode reader for both modes until Sir changes it', () async {
+      expect(await CameraSettingsService.getDefaultScanMethodForMode(CaptureMode.pk), LabelScanMethod.barcode);
+      expect(await CameraSettingsService.getDefaultScanMethodForMode(CaptureMode.rt), LabelScanMethod.barcode);
     });
 
-    test('round-trips both ways', () async {
-      await CameraSettingsService.setDefaultScanMethod(LabelScanMethod.text);
-      expect(await CameraSettingsService.getDefaultScanMethod(), LabelScanMethod.text);
-      await CameraSettingsService.setDefaultScanMethod(LabelScanMethod.barcode);
-      expect(await CameraSettingsService.getDefaultScanMethod(), LabelScanMethod.barcode);
+    test('PK and RT are chosen independently', () async {
+      await CameraSettingsService.setDefaultScanMethodForMode(CaptureMode.pk, LabelScanMethod.text);
+      expect(await CameraSettingsService.getDefaultScanMethodForMode(CaptureMode.pk), LabelScanMethod.text);
+      expect(await CameraSettingsService.getDefaultScanMethodForMode(CaptureMode.rt), LabelScanMethod.barcode);
+
+      await CameraSettingsService.setDefaultScanMethodForMode(CaptureMode.rt, LabelScanMethod.text);
+      await CameraSettingsService.setDefaultScanMethodForMode(CaptureMode.pk, LabelScanMethod.barcode);
+      expect(await CameraSettingsService.getDefaultScanMethodForMode(CaptureMode.pk), LabelScanMethod.barcode);
+      expect(await CameraSettingsService.getDefaultScanMethodForMode(CaptureMode.rt), LabelScanMethod.text);
+    });
+
+    test('the earlier single setting still applies to a mode that was never set', () async {
+      SharedPreferences.setMockInitialValues({'default_scan_method': 'text'});
+      expect(await CameraSettingsService.getDefaultScanMethodForMode(CaptureMode.pk), LabelScanMethod.text);
+      expect(await CameraSettingsService.getDefaultScanMethodForMode(CaptureMode.rt), LabelScanMethod.text);
+
+      // ...until that mode is chosen: then its own value wins.
+      await CameraSettingsService.setDefaultScanMethodForMode(CaptureMode.rt, LabelScanMethod.barcode);
+      expect(await CameraSettingsService.getDefaultScanMethodForMode(CaptureMode.rt), LabelScanMethod.barcode);
+      expect(await CameraSettingsService.getDefaultScanMethodForMode(CaptureMode.pk), LabelScanMethod.text);
     });
 
     test('an unknown stored value falls back to barcode', () async {
-      SharedPreferences.setMockInitialValues({'default_scan_method': 'something_else'});
-      expect(await CameraSettingsService.getDefaultScanMethod(), LabelScanMethod.barcode);
+      SharedPreferences.setMockInitialValues({'default_scan_method_pk': 'something_else'});
+      expect(await CameraSettingsService.getDefaultScanMethodForMode(CaptureMode.pk), LabelScanMethod.barcode);
     });
 
-    test('restore defaults puts it back to barcode', () async {
-      await CameraSettingsService.setDefaultScanMethod(LabelScanMethod.text);
+    test('restore defaults puts both back to barcode, old single value included', () async {
+      SharedPreferences.setMockInitialValues({'default_scan_method': 'text'});
+      await CameraSettingsService.setDefaultScanMethodForMode(CaptureMode.pk, LabelScanMethod.text);
+      await CameraSettingsService.setDefaultScanMethodForMode(CaptureMode.rt, LabelScanMethod.text);
       await CameraSettingsService.restoreDefaults();
-      expect(await CameraSettingsService.getDefaultScanMethod(), LabelScanMethod.barcode);
+      expect(await CameraSettingsService.getDefaultScanMethodForMode(CaptureMode.pk), LabelScanMethod.barcode);
+      expect(await CameraSettingsService.getDefaultScanMethodForMode(CaptureMode.rt), LabelScanMethod.barcode);
     });
   });
 

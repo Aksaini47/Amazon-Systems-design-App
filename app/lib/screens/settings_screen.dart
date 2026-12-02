@@ -34,7 +34,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
   bool _autoLabelScanRt = false;
   int _autoScanDelayMs = 900;
   bool _autoLabelSave = true;
-  LabelScanMethod _scanMethod = LabelScanMethod.barcode;
+  LabelScanMethod _scanMethodPk = LabelScanMethod.barcode;
+  LabelScanMethod _scanMethodRt = LabelScanMethod.barcode;
   bool _claimPhotoCountdown = false;
   // New: capture countdown (0=manual, 3/5/10=seconds)
   int _captureCountdown = 3;
@@ -72,7 +73,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _autoLabelScanRt = await CameraSettingsService.getAutoLabelScanForMode(CaptureMode.rt);
     _autoScanDelayMs = await CameraSettingsService.getAutoScanDelayMs();
     _autoLabelSave = await CameraSettingsService.getAutoLabelSave();
-    _scanMethod = await CameraSettingsService.getDefaultScanMethod();
+    _scanMethodPk = await CameraSettingsService.getDefaultScanMethodForMode(CaptureMode.pk);
+    _scanMethodRt = await CameraSettingsService.getDefaultScanMethodForMode(CaptureMode.rt);
     _claimPhotoCountdown = await CameraSettingsService.getClaimPhotoCountdown();
     _selectedStoragePath = await CameraSettingsService.getStoragePath();
     if (mounted) setState(() {});
@@ -276,17 +278,32 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   trailing: const Icon(Icons.lock_outline_rounded, size: 18, color: RfColors.textMuted),
                 ),
                 _buildRow(
-                  label: 'Default label scanner',
-                  subtitle: 'What the label screen opens with, PK and RT. BARCODE | TEXT on that screen still switches it for one label.',
+                  label: 'Label scanner — PK',
+                  subtitle: 'What the label screen opens with for packing. BARCODE | TEXT on that screen still switches it for one label.',
                   trailing: _buildDropdown<LabelScanMethod>(
-                    value: _scanMethod,
+                    value: _scanMethodPk,
                     items: const {
                       LabelScanMethod.barcode: 'Barcode',
                       LabelScanMethod.text: 'OCR (text)',
                     },
                     onChanged: (v) {
-                      setState(() => _scanMethod = v);
-                      CameraSettingsService.setDefaultScanMethod(v);
+                      setState(() => _scanMethodPk = v);
+                      CameraSettingsService.setDefaultScanMethodForMode(CaptureMode.pk, v);
+                    },
+                  ),
+                ),
+                _buildRow(
+                  label: 'Label scanner — RT',
+                  subtitle: 'What the label screen opens with for returns.',
+                  trailing: _buildDropdown<LabelScanMethod>(
+                    value: _scanMethodRt,
+                    items: const {
+                      LabelScanMethod.barcode: 'Barcode',
+                      LabelScanMethod.text: 'OCR (text)',
+                    },
+                    onChanged: (v) {
+                      setState(() => _scanMethodRt = v);
+                      CameraSettingsService.setDefaultScanMethodForMode(CaptureMode.rt, v);
                     },
                   ),
                 ),
