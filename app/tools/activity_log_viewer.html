@@ -1,0 +1,482 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RF Logger Activity Viewer</title>
+<style>
+  :root {
+    --bg: #f6f5f2; --panel: #ffffff; --ink: #1d1c1a; --muted: #6b6860; --line: #e4e1da;
+    --accent: #c96442; --ok: #2f8f4e; --warn: #b7791f; --bad: #c0392b; --info: #2b6cb0; --chip: #efede7;
+    --mono: ui-monospace, SFMono-Regular, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #1f1e1c; --panel: #2a2926; --ink: #ece9e2; --muted: #a29e94; --line: #3a3834;
+      --accent: #e0825f; --ok: #5fc183; --warn: #e3b05b; --bad: #ef7a6c; --info: #6fa8e8; --chip: #34322e;
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #1f1e1c; --panel: #2a2926; --ink: #ece9e2; --muted: #a29e94; --line: #3a3834;
+    --accent: #e0825f; --ok: #5fc183; --warn: #e3b05b; --bad: #ef7a6c; --info: #6fa8e8; --chip: #34322e;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.45 system-ui, "Segoe UI", sans-serif; }
+  header { position: sticky; top: 0; z-index: 5; background: var(--bg); border-bottom: 1px solid var(--line); padding: 12px 20px; }
+  .bar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; max-width: 1100px; margin: 0 auto; }
+  h1 { font-size: 17px; margin: 0 12px 0 0; }
+  .tabs, .filters { display: flex; gap: 6px; flex-wrap: wrap; }
+  button, .btn { font: inherit; color: var(--ink); background: var(--chip); border: 1px solid transparent; border-radius: 999px; padding: 6px 14px; cursor: pointer; }
+  button:hover { border-color: var(--line); }
+  button.on { background: var(--accent); color: #fff; }
+  button.ghost { background: transparent; border-color: var(--line); }
+  input[type=search] { font: inherit; color: var(--ink); background: var(--panel); border: 1px solid var(--line); border-radius: 999px; padding: 7px 14px; min-width: 260px; flex: 1; }
+  main { max-width: 1100px; margin: 0 auto; padding: 16px 20px 80px; }
+  #drop { border: 2px dashed var(--line); border-radius: 16px; padding: 56px 20px; text-align: center; color: var(--muted); background: var(--panel); }
+  #drop.over { border-color: var(--accent); color: var(--ink); }
+  #drop b { color: var(--ink); font-size: 18px; display: block; margin-bottom: 8px; }
+  .sub { color: var(--muted); font-size: 12.5px; }
+  .day { margin: 22px 0 8px; display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+  .day h2 { font-size: 15px; margin: 0; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 10px 14px; margin: 6px 0; cursor: pointer; display: grid; grid-template-columns: 56px 1fr auto; gap: 4px 14px; align-items: center; }
+  .card:hover { border-color: var(--accent); }
+  .time { color: var(--muted); font-variant-numeric: tabular-nums; }
+  .title { font-weight: 650; font-family: var(--mono); font-size: 13.5px; word-break: break-all; }
+  .meta { grid-column: 2 / 3; color: var(--muted); font-size: 12.5px; }
+  .chip { display: inline-block; border-radius: 999px; padding: 2px 10px; font-size: 12px; background: var(--chip); color: var(--muted); }
+  .chip.saved { background: color-mix(in srgb, var(--ok) 18%, transparent); color: var(--ok); }
+  .chip.draft, .chip.incomplete { background: color-mix(in srgb, var(--warn) 18%, transparent); color: var(--warn); }
+  .chip.problem { background: color-mix(in srgb, var(--bad) 18%, transparent); color: var(--bad); }
+  .chip.edited { background: color-mix(in srgb, var(--info) 18%, transparent); color: var(--info); }
+  .chip.mode { background: var(--chip); color: var(--ink); font-weight: 650; }
+  .chip.link { cursor: pointer; font-family: var(--mono); }
+  .chip.link:hover { color: var(--accent); }
+  .scard { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; margin: 8px 0; cursor: pointer; }
+  .scard:hover { border-color: var(--accent); }
+  .scard .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+  .scard .id { font-family: var(--mono); font-weight: 700; }
+  #modal { position: fixed; inset: 0; background: rgba(0,0,0,.45); display: none; z-index: 20; }
+  #modal.show { display: block; }
+  #sheet { position: absolute; top: 0; right: 0; bottom: 0; width: min(640px, 100%); background: var(--panel); overflow: auto; padding: 22px 24px 60px; box-shadow: -8px 0 24px rgba(0,0,0,.25); }
+  #sheet h3 { margin: 0 0 4px; font-size: 18px; font-family: var(--mono); word-break: break-all; }
+  .facts { display: flex; flex-wrap: wrap; gap: 8px 26px; margin: 14px 0; }
+  .fact small { display: block; color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .06em; }
+  .fact span { font-family: var(--mono); }
+  .step { display: grid; grid-template-columns: 62px 14px 1fr; gap: 8px; padding: 6px 0; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; margin-top: 6px; background: var(--muted); }
+  .dot.success { background: var(--ok); } .dot.warning { background: var(--warn); } .dot.error { background: var(--bad); }
+  .step .d { color: var(--muted); font-size: 12.5px; }
+  pre { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 10px; overflow: auto; font: 12px/1.5 var(--mono); white-space: pre-wrap; word-break: break-all; }
+  .x { float: right; }
+  .count { color: var(--muted); margin: 10px 0; }
+</style>
+</head>
+<body>
+<header>
+  <div class="bar">
+    <h1>RF Logger Activity Viewer</h1>
+    <div class="tabs" id="tabs" hidden>
+      <button data-view="orders" class="on">Orders</button>
+      <button data-view="sessions">App sessions</button>
+    </div>
+    <input id="q" type="search" placeholder="Find Order ID, AWB, session ID, QC reason, error text..." hidden>
+    <button class="ghost" id="open">Open log files</button>
+    <input id="file" type="file" accept=".txt,text/plain" multiple hidden>
+  </div>
+  <div class="bar" style="margin-top:8px">
+    <div class="filters" id="filters" hidden>
+      <button data-f="all" class="on">All</button><button data-f="pk">PK</button><button data-f="rt">RT</button>
+      <button data-f="problems">Problems</button><button data-f="drafts">Drafts / incomplete</button>
+    </div>
+    <span class="sub" id="status"></span>
+  </div>
+</header>
+<main>
+  <div id="drop"><b>Drop the activity log here</b>
+    On the phone: Settings &rarr; Activity log &rarr; Export button (top right) &rarr; save the .txt, copy it to this PC.<br>
+    You can drop several files at once (the phone's own <code>activity_YYYY-MM-DD.txt</code> files work too).<br>
+    <span class="sub">Everything is read inside this page. Nothing is uploaded.</span></div>
+  <div id="out"></div>
+</main>
+<div id="modal"><div id="sheet"></div></div>
+
+<script>
+'use strict';
+// ── Parse (same rules as the app: lib/utils/activity_log_model.dart) ────────
+const STAMP = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})/;
+
+function parseLine(line) {
+  const raw = line.replace(/\s+$/, '');
+  const parts = raw.split(' | ');
+  let time = null, dayKey = null;
+  const m = STAMP.exec(parts[0]);
+  if (m) { time = new Date(+m[1], +m[2]-1, +m[3], +m[4], +m[5], +m[6]); dayKey = `${m[1]}-${m[2]}-${m[3]}`; }
+  let mode = null, event = null, orderId = null, awb = null, qc = null, qcSub = null, session = null;
+  const extra = {}; let lastKey = null;
+  for (let i = time ? 1 : 0; i < parts.length; i++) {
+    const p = parts[i].trim();
+    if (!p) continue;
+    if (p === 'PK' || p === 'RT') { mode = p; continue; }
+    const eq = p.indexOf('=');
+    if (eq <= 0) {
+      if (lastKey !== null) { if (lastKey === '\0event') event = `${event} | ${p}`; else extra[lastKey] = `${extra[lastKey]} | ${p}`; }
+      continue;
+    }
+    const key = p.slice(0, eq), value = p.slice(eq + 1);
+    switch (key) {
+      case 'order': orderId = value; lastKey = null; break;
+      case 'awb': awb = value; lastKey = null; break;
+      case 'event': event = value; lastKey = '\0event'; break;
+      case 'qc': qc = value; lastKey = null; break;
+      case 'qc_sub': qcSub = value; lastKey = null; break;
+      case 'session': session = value; lastKey = null; break;
+      default: extra[key] = value; lastKey = key;
+    }
+  }
+  return { raw, time, dayKey, mode, event: event || 'note', orderId: orderId || null, awb: awb || null,
+           qc: qc || null, qcSub: qcSub || null, session: session || null, extra };
+}
+
+// ── Plain words ─────────────────────────────────────────────────────────────
+const QC_NAMES = { ok: 'OK', damaged: 'Damaged', different: 'Different item', damagedDifferent: 'Damaged + Different', emptyBox: 'Empty box' };
+const QC_SUB = { heavilyDamaged: 'Heavily damaged', minorDamage: 'Minor damage', mildlyUsed: 'Mildly used', heavilyUsed: 'Heavily used',
+                 differentItem: 'Different item', counterfeitItem: 'Counterfeit / fake', emptyBoxReceived: 'Empty box' };
+const PHOTO = { label: 'Return label', contents: 'Package contents', front: 'Product front', back: 'Product back', serial: 'Serial / FPC' };
+const photoName = s => PHOTO[s] || (s ? s : 'Photo');
+function prettify(id) {
+  const t = id.replace(/_/g, ' ').replace(/([a-z])([A-Z])/g, (_, a, b) => `${a} ${b.toLowerCase()}`).trim();
+  return t ? t[0].toUpperCase() + t.slice(1) : id;
+}
+function duration(sec) {
+  const s = parseInt(sec, 10); if (isNaN(s)) return '';
+  if (s < 60) return `${s} s`;
+  const m = Math.floor(s / 60), r = s % 60; return r === 0 ? `${m} min` : `${m} min ${r} s`;
+}
+const millis = v => { const n = parseInt(v, 10); if (isNaN(n)) return ''; return n < 1000 ? `${n} ms` : `${(n / 1000).toFixed(1)} s`; };
+const megabytes = v => { const n = parseInt(v, 10); if (isNaN(n)) return ''; return `${(n / 1048576).toFixed(1)} MB`; };
+const short = (t, max = 140) => { const x = String(t).replace(/\s+/g, ' ').trim(); return x.length <= max ? x : x.slice(0, max - 1) + '…'; };
+const qcName = q => !q ? '' : (QC_NAMES[q] || prettify(q));
+const qcSubName = s => !s ? '' : s.split('+').map(n => QC_SUB[n] || prettify(n)).join(', ');
+const AUTO_REASON = { setting_off: 'auto-save is switched off', order_id_invalid: 'the Order ID is not complete', awb_missing: 'the AWB was not read yet',
+  awb_needs_review: 'the AWB needs checking', awb_not_12_digits: 'the AWB is too short', order_id_conflict: 'barcode and text gave different Order IDs', duplicate: 'this Order ID is already saved' };
+
+function describe(e) {
+  const x = e.extra, I = (label, o = {}) => ({ label, detail: o.detail || null, severity: o.severity || 'info', minor: !!o.minor });
+  const err = x.error ? short(x.error) : null;
+  switch (e.event) {
+    case 'app_open': return I('App opened');
+    case 'camera_ready': return I('Camera ready', { detail: millis(x.init_ms) ? `started in ${millis(x.init_ms)}` : null, minor: true });
+    case 'camera_init_failed': return I('Camera could not start', { detail: err, severity: 'error' });
+    case 'camera_init_blocked': return I('Camera start skipped (already busy)', { minor: true });
+    case 'camera_dispose_failed': return I('Camera did not close cleanly', { detail: err, severity: 'warning', minor: true });
+    case 'dnd_engage': return I(x.granted === 'false' ? 'Do Not Disturb not allowed' : 'Do Not Disturb on', { minor: true });
+    case 'dnd_prompt_skipped': return I('Do Not Disturb prompt skipped', { minor: true });
+    case 'video_start': return I('Recording started');
+    case 'video_stop': { const d = duration(x.duration_sec); return I('Recording stopped', { detail: d ? `length ${d}` : null }); }
+    case 'video_stop_failed': return I('Recording could not be stopped cleanly', { detail: err, severity: 'error' });
+    case 'draft_saved': { const s = megabytes(x.size), salv = x.salvaged === 'true';
+      return I(salv ? 'Video recovered and kept as a draft' : 'Video kept safely as a draft', { detail: s || null, severity: salv ? 'warning' : 'info' }); }
+    case 'draft_retained': return I('Cancelled - video kept in Drafts', { severity: 'warning' });
+    case 'draft_promoted': return I('Draft saved as an order', { severity: 'success' });
+    case 'capture_reset': return I('Ready for the next recording', { minor: true });
+    case 'qc_verdict': { const main = qcName(e.qc), sub = x.qc_sub_label || qcSubName(e.qcSub);
+      return I(main ? `QC reason: ${main}` : 'QC reason chosen', { detail: sub || null }); }
+    case 'photo_saved': return I(`Photo taken - ${photoName(x.type)}`);
+    case 'photo_failed': return I(`Photo failed - ${photoName(x.type)}`, { detail: err, severity: 'error' });
+    case 'label_popup_open': return I('Label screen opened', { detail: x.barcode_mode === 'false' ? 'text (OCR) scanner' : 'barcode scanner', minor: true });
+    case 'barcode_scanner_first_detection': return I('First barcode read', { detail: millis(x.ms_since_open) ? `after ${millis(x.ms_since_open)}` : null, minor: true });
+    case 'barcode_scanner_stuck': return I('Barcode camera was not starting', { severity: 'warning' });
+    case 'barcode_scanner_retry': return I('Barcode scanner restarted', { minor: true });
+    case 'auto_save_blocked': return I('Auto-save waited', { detail: AUTO_REASON[x.reason] || (x.reason ? x.reason.replace(/_/g, ' ') : 'a check failed'), severity: 'warning', minor: true });
+    case 'barcode_saved': { const auto = x.auto_source && x.auto_source !== 'manual';
+      return I('Order ID and AWB confirmed', { detail: auto ? 'saved automatically' : 'saved with the Save button' }); }
+    case 'shipment_saved': return I('Order saved', { severity: 'success' });
+    case 'shipment_save_failed': return I('Order could not be saved', { detail: err, severity: 'error' });
+    case 'meta_written': return I('Order details file written', { minor: true });
+    case 'order_metadata_updated': { const prev = x.previousId;
+      return I('Order edited', { detail: prev && prev !== e.orderId ? `Order ID changed from ${prev}` : null }); }
+    case 'orphan_sweep': return I('Recordings recovered after a crash', { detail: `${x.recovered || '0'} recovered`, severity: 'warning' });
+    case 'record_blocked_low_storage': return I('Recording blocked - storage is low', { detail: megabytes(x.free_bytes) ? `${megabytes(x.free_bytes)} free` : null, severity: 'error' });
+    case 'record_autostop_low_storage': return I('Recording stopped - storage ran out', { detail: megabytes(x.free_bytes) ? `${megabytes(x.free_bytes)} free` : null, severity: 'error' });
+    case 'record_start_blocked': { const why = { camera_not_ready: 'camera not ready', camera_transitioning: 'camera was switching' }[x.reason] || (x.reason ? x.reason.replace(/_/g, ' ') : null);
+      return I('Recording could not start', { detail: why, severity: 'warning' }); }
+    case 'note': return I(short(e.raw));
+    default: return I(prettify(e.event));
+  }
+}
+
+// ── Groups (same rules as groupActivityDay) ─────────────────────────────────
+const SESSION_EVENTS = new Set(['video_start','video_stop','video_stop_failed','draft_saved','draft_retained','qc_verdict','photo_saved','photo_failed',
+  'barcode_saved','shipment_saved','shipment_save_failed','draft_promoted','order_metadata_updated','record_blocked_low_storage','record_autostop_low_storage']);
+const EDIT_EVENTS = new Set(['order_metadata_updated', 'meta_written']);
+const SAVED = new Set(['shipment_saved', 'draft_promoted']);
+const DRAFTISH = new Set(['draft_saved', 'draft_retained']);
+const FAILS = new Set(['shipment_save_failed', 'video_stop_failed', 'record_blocked_low_storage', 'record_autostop_low_storage']);
+const THREE_H = 3 * 3600 * 1000;
+
+function newGroup(isSystem, mode, orderId) { return { isSystem, mode: mode || null, orderId: orderId || null, events: [] }; }
+const gStart = g => g.events.length ? g.events[0].time : null;
+const gEnd = g => g.events.length ? g.events[g.events.length - 1].time : null;
+const gLast = (g, pick) => { for (let i = g.events.length - 1; i >= 0; i--) { const v = pick(g.events[i]); if (v) return v; } return null; };
+const gHas = (g, set) => g.events.some(e => set.has(e.event));
+const gSession = g => { for (const e of g.events) if (e.session) return e.session; return null; };
+function outcome(g) {
+  if (gHas(g, SAVED)) return 'saved';
+  if (gHas(g, FAILS)) return 'problem';
+  if (g.events.length && g.events.every(e => EDIT_EVENTS.has(e.event))) return 'edited';
+  if (gHas(g, DRAFTISH)) return 'draft';
+  return 'incomplete';
+}
+const issues = g => g.events.filter(e => describe(e).severity === 'error').length;
+const photos = g => g.events.filter(e => e.event === 'photo_saved').length;
+function videoLength(g) { for (let i = g.events.length - 1; i >= 0; i--) if (g.events[i].event === 'video_stop') return duration(g.events[i].extra.duration_sec); return ''; }
+const cmp = (a, b) => (a === null && b === null) ? 0 : a === null ? -1 : b === null ? 1 : a - b;
+
+function groupDay(dayKey, events) {
+  const groups = [], system = newGroup(true);
+  const open = { PK: null, RT: null }, pending = { PK: [], RT: [] };
+  const mk = (mode, orderId) => { const g = newGroup(false, mode, orderId); groups.push(g); return g; };
+  for (const e of events) {
+    const m = e.mode;
+    if (e.orderId) {
+      let g = m ? open[m] : null;
+      const canAdopt = g && !g.orderId && !EDIT_EVENTS.has(e.event) &&
+        (!gEnd(g) || !e.time || (e.time - gEnd(g)) <= THREE_H);
+      if (g && (canAdopt || g.orderId === e.orderId)) { g.orderId = e.orderId; }
+      else {
+        g = null;
+        for (let i = groups.length - 1; i >= 0; i--) if (groups[i].orderId === e.orderId && groups[i].mode === m) { g = groups[i]; break; }
+        if (!g) g = mk(m, e.orderId);
+      }
+      if (m && open[m] === null && g.events.length === 0) open[m] = g;
+      if (m) { g.events.push(...pending[m]); pending[m].length = 0; }
+      g.events.push(e);
+      if (m && (e.event === 'shipment_saved' || e.event === 'draft_promoted' || e.event === 'shipment_save_failed')) open[m] = null;
+    } else if (!m) {
+      system.events.push(e);
+    } else {
+      let g = open[m];
+      if (e.event === 'video_start') {
+        g = mk(m, null); open[m] = g; g.events.push(...pending[m]); pending[m].length = 0; g.events.push(e);
+      } else if (g) {
+        g.events.push(e);
+        if (e.event === 'capture_reset' || e.event === 'draft_retained') open[m] = null;
+      } else if (SESSION_EVENTS.has(e.event)) {
+        g = mk(m, null); g.events.push(e); open[m] = g;
+      } else pending[m].push(e);
+    }
+  }
+  for (const k of ['PK', 'RT']) system.events.push(...pending[k]);
+  const real = [];
+  for (const g of groups) {
+    if (!g.orderId && !g.events.some(e => SESSION_EVENTS.has(e.event))) system.events.push(...g.events); else real.push(g);
+  }
+  system.events.sort((a, b) => cmp(a.time, b.time));
+  real.sort((a, b) => cmp(gStart(b), gStart(a)));
+  return { dayKey, groups: real, system: system.events.length ? system : null };
+}
+
+// ── State ───────────────────────────────────────────────────────────────────
+let EVENTS = [];            // all parsed events, deduped, time-ordered
+let DAYS = [];              // grouped per day, newest first
+let view = 'orders', filter = 'all', query = '', dayLimit = 14, techSteps = false;
+
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const pad = n => String(n).padStart(2, '0');
+const hhmm = d => d ? `${pad(d.getHours())}:${pad(d.getMinutes())}` : '--:--';
+const hhmmss = d => d ? `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}` : '--:--:--';
+
+function dayLabel(key) {
+  const [y, m, d] = key.split('-').map(Number), dt = new Date(y, m - 1, d), now = new Date();
+  const days = Math.round((new Date(now.getFullYear(), now.getMonth(), now.getDate()) - dt) / 86400000);
+  const long = dt.toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' });
+  return days === 0 ? `Today - ${long}` : days === 1 ? `Yesterday - ${long}` : long;
+}
+
+function load(texts) {
+  const seen = new Set(), evs = [];
+  for (const t of texts) {
+    let fallbackDay = null;
+    for (const line of t.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      const h = /^===\s*(\d{4}-\d{2}-\d{2})\s*===/.exec(line);
+      if (h) { fallbackDay = h[1]; continue; }
+      if (seen.has(line)) continue;
+      seen.add(line);
+      const e = parseLine(line);
+      if (!e.dayKey) e.dayKey = fallbackDay || (evs.length ? evs[evs.length - 1].dayKey : null);
+      if (e.dayKey) fallbackDay = e.dayKey;
+      evs.push(e);
+    }
+  }
+  evs.sort((a, b) => (a.dayKey === b.dayKey ? 0 : a.dayKey < b.dayKey ? -1 : 1) || cmp(a.time, b.time));
+  EVENTS = evs;
+  const byDay = new Map();
+  for (const e of evs) { if (!byDay.has(e.dayKey)) byDay.set(e.dayKey, []); byDay.get(e.dayKey).push(e); }
+  DAYS = [...byDay.keys()].sort().reverse().map(k => groupDay(k, byDay.get(k)));
+  $('drop').hidden = EVENTS.length > 0;
+  for (const id of ['tabs', 'filters', 'q']) $(id).hidden = EVENTS.length === 0;
+  render();
+}
+
+// ── Find + filter ───────────────────────────────────────────────────────────
+const alnum = s => s.toLowerCase().replace(/[^a-z0-9]/g, '');
+function matches(g, query) {
+  const q = query.trim(); if (!q) return true;
+  const digits = alnum(q);
+  if (digits) {
+    if (g.orderId && alnum(g.orderId).includes(digits)) return true;
+    if (g.events.some(e => e.awb && alnum(e.awb).includes(digits))) return true;
+  }
+  const lower = q.toLowerCase();
+  return g.events.some(e => {
+    if (e.raw.toLowerCase().includes(lower)) return true;
+    const i = describe(e); return i.label.toLowerCase().includes(lower) || (i.detail || '').toLowerCase().includes(lower);
+  });
+}
+function passes(g, f) {
+  switch (f) {
+    case 'pk': return g.mode === 'PK';
+    case 'rt': return g.mode === 'RT';
+    case 'problems': return outcome(g) === 'problem' || issues(g) > 0;
+    case 'drafts': return outcome(g) === 'draft' || outcome(g) === 'incomplete';
+    default: return true;
+  }
+}
+function visibleDays() {
+  const out = [];
+  for (const d of DAYS) {
+    const groups = d.groups.filter(g => passes(g, filter) && matches(g, query));
+    const sys = filter === 'all' && d.system && matches(d.system, query) ? d.system : null;
+    if (groups.length || sys) out.push({ dayKey: d.dayKey, groups, system: sys });
+  }
+  return out;
+}
+
+// ── Render ──────────────────────────────────────────────────────────────────
+const OUT_LABEL = { saved: 'Saved', draft: 'Draft', problem: 'Problem', edited: 'Edited', incomplete: 'Incomplete' };
+
+function cardHtml(g, di, gi) {
+  const o = outcome(g), s = gSession(g), qc = qcName(gLast(g, e => e.qc)), sub = qcSubName(gLast(g, e => e.qcSub));
+  const bits = [];
+  if (qc) bits.push(`QC: ${esc(qc)}${sub ? ' · ' + esc(sub) : ''}`);
+  const awb = gLast(g, e => e.awb); if (awb) bits.push(`AWB ${esc(awb)}`);
+  const v = videoLength(g); if (v) bits.push(`video ${esc(v)}`);
+  const p = photos(g); if (p) bits.push(`${p} photo${p > 1 ? 's' : ''}`);
+  const bad = issues(g); if (bad) bits.push(`<span style="color:var(--bad)">${bad} problem${bad > 1 ? 's' : ''}</span>`);
+  return `<div class="card" data-d="${di}" data-g="${gi}">
+    <div class="time">${hhmm(gStart(g))}</div>
+    <div class="title">${g.orderId ? esc(g.orderId) : 'No Order ID yet'}</div>
+    <div>${g.mode ? `<span class="chip mode">${g.mode}</span> ` : ''}<span class="chip ${o}">${OUT_LABEL[o]}</span></div>
+    <div class="meta">${bits.join(' · ')}${s ? `${bits.length ? ' · ' : ''}<span class="chip link" data-session="${esc(s)}" title="Show only this app session">${esc(s)}</span>` : ''}</div>
+  </div>`;
+}
+
+let SHOWN = [];
+function renderOrders() {
+  SHOWN = visibleDays();
+  const total = SHOWN.reduce((n, d) => n + d.groups.length, 0);
+  $('status').textContent = `${EVENTS.length} log lines · ${DAYS.length} days · ${total} orders shown`;
+  if (!SHOWN.length) { $('out').innerHTML = '<p class="count">Nothing matches.</p>'; return; }
+  let html = '';
+  SHOWN.slice(0, dayLimit).forEach((d, di) => {
+    const saved = d.groups.filter(g => outcome(g) === 'saved').length, prob = d.groups.filter(g => outcome(g) === 'problem' || issues(g) > 0).length;
+    html += `<div class="day"><h2>${esc(dayLabel(d.dayKey))}</h2><span class="sub">${d.groups.length} orders · ${saved} saved${prob ? ` · ${prob} with problems` : ''}</span></div>`;
+    html += d.groups.map((g, gi) => cardHtml(g, di, gi)).join('');
+    if (d.system) html += `<div class="card" data-d="${di}" data-g="sys"><div class="time">${hhmm(gStart(d.system))}</div><div class="title">App and camera activity</div><div><span class="chip">${d.system.events.length} lines</span></div></div>`;
+  });
+  if (SHOWN.length > dayLimit) html += `<p><button id="more">Show older days (${SHOWN.length - dayLimit} more)</button></p>`;
+  $('out').innerHTML = html;
+  const more = $('more'); if (more) more.onclick = () => { dayLimit += 14; render(); };
+}
+
+function sessionList() {
+  const m = new Map();
+  for (const e of EVENTS) {
+    const id = e.session || '(before sessions existed)';
+    if (!m.has(id)) m.set(id, []);
+    m.get(id).push(e);
+  }
+  return [...m.entries()].map(([id, evs]) => {
+    const times = evs.map(e => e.time).filter(Boolean);
+    const start = times.length ? new Date(Math.min(...times)) : null, end = times.length ? new Date(Math.max(...times)) : null;
+    // Orders of this session = per-day groups whose first session id matches.
+    let orders = 0, saved = 0, prob = 0;
+    for (const d of DAYS) for (const g of d.groups) if ((gSession(g) || '(before sessions existed)') === id) {
+      orders++; if (outcome(g) === 'saved') saved++; if (outcome(g) === 'problem' || issues(g) > 0) prob++;
+    }
+    return { id, start, end, lines: evs.length, orders, saved, prob };
+  }).sort((a, b) => cmp(b.start, a.start));
+}
+function renderSessions() {
+  const list = sessionList().filter(s => !query.trim() || s.id.toLowerCase().includes(query.trim().toLowerCase()));
+  $('status').textContent = `${list.length} app sessions · ${EVENTS.length} log lines`;
+  if (!list.length) { $('out').innerHTML = '<p class="count">Nothing matches.</p>'; return; }
+  $('out').innerHTML = '<p class="count">One session = one run of the app (cold start until the app is closed or killed). Click one to see its orders.</p>' +
+    list.map(s => `<div class="scard" data-session="${esc(s.id)}"><div class="row"><span class="id">${esc(s.id)}</span>
+      <span class="sub">${s.start ? s.start.toLocaleString('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : ''} → ${hhmm(s.end)}</span></div>
+      <div class="row sub" style="margin-top:4px"><span>${s.orders} orders</span><span>${s.saved} saved</span>${s.prob ? `<span style="color:var(--bad)">${s.prob} with problems</span>` : ''}<span>${s.lines} log lines</span></div></div>`).join('');
+}
+
+function render() {
+  if (!EVENTS.length) { $('out').innerHTML = ''; $('status').textContent = ''; return; }
+  document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('on', b.dataset.view === view));
+  document.querySelectorAll('#filters button').forEach(b => b.classList.toggle('on', b.dataset.f === filter));
+  $('filters').style.visibility = view === 'orders' ? 'visible' : 'hidden';
+  if (view === 'orders') renderOrders(); else renderSessions();
+}
+
+// ── Detail sheet ────────────────────────────────────────────────────────────
+function fact(label, value) { return `<div class="fact"><small>${esc(label)}</small><span>${esc(value)}</span></div>`; }
+function openSheet(g, dayKey) {
+  const o = g.isSystem ? null : outcome(g), s = gSession(g);
+  const steps = g.events.filter(e => techSteps || !describe(e).minor), hidden = g.events.length - g.events.filter(e => !describe(e).minor).length;
+  let h = `<button class="ghost x" id="close">Close</button>`;
+  h += `<h3>${g.isSystem ? 'App and camera activity' : (g.orderId || 'No Order ID yet')}</h3><div class="sub">${esc(dayLabel(dayKey))} · ${hhmmss(gStart(g))} – ${hhmmss(gEnd(g))}</div>`;
+  if (!g.isSystem) {
+    const awb = gLast(g, e => e.awb), qc = qcName(gLast(g, e => e.qc)), sub = qcSubName(gLast(g, e => e.qcSub));
+    h += `<div class="facts">${fact('Result', OUT_LABEL[o])}${g.mode ? fact('Mode', g.mode) : ''}${qc ? fact('QC reason', qc + (sub ? ` (${sub})` : '')) : ''}${awb ? fact('AWB', awb) : ''}
+      ${videoLength(g) ? fact('Video', videoLength(g)) : ''}${photos(g) ? fact('Photos', photos(g)) : ''}${s ? fact('App session', s) : ''}</div>`;
+  }
+  h += `<h4 class="sub" style="letter-spacing:.1em">WHAT HAPPENED</h4>`;
+  h += steps.map(e => { const i = describe(e);
+    return `<div class="step"><div class="time">${hhmmss(e.time)}</div><div class="dot ${i.severity}"></div><div>${esc(i.label)}${i.detail ? `<div class="d">${esc(i.detail)}</div>` : ''}</div></div>`; }).join('');
+  if (hidden > 0) h += `<p><button class="ghost" id="tech">${techSteps ? 'Hide' : 'Show'} ${hidden} technical steps</button></p>`;
+  h += `<h4 class="sub" style="letter-spacing:.1em">TECHNICAL DETAILS · ${g.events.length} LOG LINES</h4><pre id="rawlines">${esc(g.events.map(e => e.raw).join('\n'))}</pre>
+    <button class="ghost" id="copyraw">Copy lines</button>`;
+  $('sheet').innerHTML = h; $('modal').classList.add('show');
+  $('close').onclick = closeSheet;
+  const t = $('tech'); if (t) t.onclick = () => { techSteps = !techSteps; openSheet(g, dayKey); };
+  $('copyraw').onclick = () => navigator.clipboard && navigator.clipboard.writeText(g.events.map(e => e.raw).join('\n'));
+}
+function closeSheet() { $('modal').classList.remove('show'); }
+
+// ── Wiring ──────────────────────────────────────────────────────────────────
+async function readFiles(files) {
+  const texts = [];
+  for (const f of files) texts.push(await f.text());
+  load(texts);
+}
+$('open').onclick = () => $('file').click();
+$('file').onchange = e => { if (e.target.files.length) readFiles(e.target.files); };
+const drop = $('drop');
+for (const t of ['dragenter', 'dragover']) window.addEventListener(t, e => { e.preventDefault(); drop.classList.add('over'); });
+for (const t of ['dragleave', 'drop']) window.addEventListener(t, e => { e.preventDefault(); drop.classList.remove('over'); });
+window.addEventListener('drop', e => { if (e.dataTransfer && e.dataTransfer.files.length) readFiles(e.dataTransfer.files); });
+$('tabs').onclick = e => { const b = e.target.closest('button'); if (b) { view = b.dataset.view; render(); } };
+$('filters').onclick = e => { const b = e.target.closest('button'); if (b) { filter = b.dataset.f; dayLimit = 14; render(); } };
+$('q').oninput = e => { query = e.target.value; dayLimit = 14; render(); };
+$('modal').onclick = e => { if (e.target.id === 'modal') closeSheet(); };
+window.addEventListener('keydown', e => { if (e.key === 'Escape') closeSheet(); });
+$('out').onclick = e => {
+  const link = e.target.closest('[data-session]');
+  if (link) { query = link.dataset.session; $('q').value = query; view = 'orders'; filter = 'all'; dayLimit = 14; render(); e.stopPropagation(); return; }
+  const card = e.target.closest('.card'); if (!card) return;
+  const d = SHOWN[+card.dataset.d]; if (!d) return;
+  openSheet(card.dataset.g === 'sys' ? d.system : d.groups[+card.dataset.g], d.dayKey);
+};
+window.__rfViewer = { parseLine, describe, groupDay, outcome, load };  // for the test script
+</script>
+</body>
+</html>

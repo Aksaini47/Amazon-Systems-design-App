@@ -1,5 +1,7 @@
+import 'dart:convert';
 import 'dart:math' as math;
 
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -391,6 +393,32 @@ class _ActivityLogScreenState extends State<ActivityLogScreen> {
     ));
   }
 
+  /// Saves the whole log as one `.txt` (Android's save dialog: pick Downloads
+  /// or Drive) - the file the office-PC viewer opens.
+  Future<void> _exportLog() async {
+    final messenger = ScaffoldMessenger.of(context);
+    void say(String text) => messenger.showSnackBar(SnackBar(
+          content: Text(text),
+          duration: const Duration(milliseconds: 2400),
+          behavior: SnackBarBehavior.floating,
+        ));
+    try {
+      final text = await ActivityLogService.exportAllText();
+      if (text.trim().isEmpty) {
+        say('Nothing to export yet');
+        return;
+      }
+      final saved = await FilePicker.platform.saveFile(
+        dialogTitle: 'Save activity log',
+        fileName: ActivityLogService.exportFileName(),
+        bytes: Uint8List.fromList(utf8.encode(text)),
+      );
+      if (saved != null) say('Activity log saved');
+    } catch (e) {
+      say('Could not save the log');
+    }
+  }
+
   Future<void> _pickDate() async {
     if (_models.isEmpty) return;
     final newest = _models.first.day;
@@ -437,6 +465,13 @@ class _ActivityLogScreenState extends State<ActivityLogScreen> {
             tooltip: 'Refresh',
             size: 40,
             onPressed: _loading ? null : _load,
+          ),
+          const SizedBox(width: 8),
+          RfIconButton(
+            icon: Icons.ios_share_rounded,
+            tooltip: 'Export log (.txt)',
+            size: 40,
+            onPressed: hasData ? _exportLog : null,
           ),
           if (_view == ActivityLogView.raw) ...[
             const SizedBox(width: 8),

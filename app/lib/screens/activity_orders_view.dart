@@ -727,6 +727,7 @@ class _GroupSheetState extends State<_GroupSheet> {
               if (g.videoLength.isNotEmpty) _Fact('Video', g.videoLength),
               if (g.photoCount > 0) _Fact('Photos', '${g.photoCount}'),
               if (g.issueCount > 0) _Fact('Problems', '${g.issueCount}', color: RfColors.error),
+              if (g.session != null) _Fact('App session', g.session!, mono: true, onCopy: () => _copy(g.session!, 'Session ID')),
             ],
           ),
         ],

@@ -65,6 +65,7 @@ class AnalyticsService {
     String? qc,
     String? qcSub,
     Map<String, String>? extra,
+    String? sessionId,
   }) async {
     if (Firebase.apps.isEmpty) return;
     try {
@@ -85,6 +86,7 @@ class AnalyticsService {
         if (awb != null && awb.isNotEmpty) 'awb': awb,
         if (qc != null && qc.isNotEmpty) 'qc': qc,
         if (qcSub != null && qcSub.isNotEmpty) 'qc_sub': qcSub,
+        if (sessionId != null && sessionId.isNotEmpty) 'session_id': sessionId,
         'app_version': CaptureSession.appVersion,
         if (patch != null) 'patch_number': patch,
         if (extra != null && extra.isNotEmpty) 'extra': extra,

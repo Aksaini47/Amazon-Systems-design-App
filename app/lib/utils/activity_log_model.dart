@@ -28,6 +28,10 @@ class ActivityEvent {
   /// Every other `key=value` of the line.
   final Map<String, String> extra;
 
+  /// The app run the line was written in (`session=`), or null for lines
+  /// written before sessions existed.
+  final String? session;
+
   const ActivityEvent({
     required this.raw,
     required this.time,
@@ -38,6 +42,7 @@ class ActivityEvent {
     required this.qc,
     required this.qcSub,
     required this.extra,
+    this.session,
   });
 }
 
@@ -58,7 +63,7 @@ ActivityEvent parseActivityLine(String line) {
     );
   }
 
-  String? mode, event, orderId, awb, qc, qcSub;
+  String? mode, event, orderId, awb, qc, qcSub, session;
   final extra = <String, String>{};
   String? lastKey; // a value that itself contained " | " continues here
   for (var i = time == null ? 0 : 1; i < parts.length; i++) {
@@ -97,6 +102,9 @@ ActivityEvent parseActivityLine(String line) {
       case 'qc_sub':
         qcSub = value;
         lastKey = null;
+      case 'session':
+        session = value;
+        lastKey = null;
       default:
         extra[key] = value;
         lastKey = key;
@@ -113,6 +121,7 @@ ActivityEvent parseActivityLine(String line) {
     qc: (qc == null || qc.isEmpty) ? null : qc,
     qcSub: (qcSub == null || qcSub.isEmpty) ? null : qcSub,
     extra: extra,
+    session: (session == null || session.isEmpty) ? null : session,
   );
 }
 
@@ -370,6 +379,14 @@ class ActivityGroup {
   String? get awb => _last((e) => e.awb);
   String? get qc => _last((e) => e.qc);
   String? get qcSub => _last((e) => e.qcSub);
+
+  /// The app run this order's lines were written in (the first one named).
+  String? get session {
+    for (final e in events) {
+      if (e.session != null) return e.session;
+    }
+    return null;
+  }
 
   String? _last(String? Function(ActivityEvent e) pick) {
     for (var i = events.length - 1; i >= 0; i--) {

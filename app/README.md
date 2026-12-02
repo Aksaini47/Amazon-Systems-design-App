@@ -29,7 +29,14 @@ on the phone (backend sync was removed in 2.0.0 patch 8).
   case ignored, or a word like "damaged"), quick filters (All / PK / RT /
   Problems / Drafts) and a go-to-date calendar. The **Raw log** tab is the
   every-line viewer with the fast scroller. Parsing / grouping / find live in
-  `utils/activity_log_model.dart`; the log file format is unchanged.
+  `utils/activity_log_model.dart`.
+  Every app run gets a **session ID** (`yyMMdd-HHmm-xxx`), written on each log
+  line as a last `session=` field (older lines simply have none), mirrored to
+  Firestore as `session_id`, and shown in a card's detail sheet. The **Export**
+  button (top right) saves the whole log as one `rf_activity_log_<day>.txt`;
+  open it on the office PC with `tools/activity_log_viewer.html` (double-click,
+  drop the file; offline, nothing uploaded): the same Orders view plus an
+  "App sessions" tab, find, filters and the raw lines.
 - Gallery: browse, edit, re-tag, pinch-zoom; drafts auto-recovered after a
   crash. "Replace photo" (and capturing a missing draft photo) opens the app's
   own camera — 3:4 viewfinder, tap to focus, pinch zoom, flash, Retake / Use

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
@@ -17,6 +18,30 @@ class ActivityLogService {
 
   static const _logDirName = 'RepairFully/logs';
   static const retentionDays = 60;
+
+  static String? _sessionId;
+
+  /// One id per app run (cold start to kill), written on every log line as
+  /// `session=` and mirrored to Firestore as `session_id`, so a phone's
+  /// events - in the file, in the Firebase console, or in the office-PC viewer
+  /// - can be told apart run by run. Shape: `yyMMdd-HHmm-xxx` (start time +
+  /// 3 random letters/digits), e.g. `261202-1807-k3f`.
+  static String get sessionId => _sessionId ??= newSessionId(DateTime.now());
+
+  /// Builds a session id for a run that started at [start].
+  @visibleForTesting
+  static String newSessionId(DateTime start, [Random? random]) {
+    String two(int v) => v.toString().padLeft(2, '0');
+    const chars = 'abcdefghijkmnpqrstuvwxyz23456789'; // no look-alikes (l, o, 0, 1)
+    final r = random ?? Random();
+    final tail = List.generate(3, (_) => chars[r.nextInt(chars.length)]).join();
+    return '${two(start.year % 100)}${two(start.month)}${two(start.day)}-'
+        '${two(start.hour)}${two(start.minute)}-$tail';
+  }
+
+  /// Forget the run's id (tests only).
+  @visibleForTesting
+  static void resetSessionForTest() => _sessionId = null;
 
   static Future<Directory> _logsDir() async {
     final base = await getApplicationDocumentsDirectory();
@@ -53,6 +78,7 @@ class ActivityLogService {
     String? qc,
     String? qcSub,
     Map<String, String>? extra,
+    String? session,
   }) {
     final ts = '${_dayKey(now)} '
         '${now.hour.toString().padLeft(2, '0')}:'
@@ -71,6 +97,7 @@ class ActivityLogService {
         ...extra.entries
             .where((e) => e.value.isNotEmpty)
             .map((e) => '${e.key}=${e.value}'),
+      if (session != null && session.isNotEmpty) 'session=$session',
     ];
     return parts.join(' | ');
   }
@@ -96,6 +123,7 @@ class ActivityLogService {
       qc: qc,
       qcSub: qcSub,
       extra: extra,
+      sessionId: sessionId,
     ));
 
     try {
@@ -109,6 +137,7 @@ class ActivityLogService {
         qc: qc,
         qcSub: qcSub,
         extra: extra,
+        session: sessionId,
       )}\n';
       final dir = await _logsDir();
       final file = File('${dir.path}/${_fileNameFor(now)}');
@@ -205,6 +234,25 @@ class ActivityLogService {
     }
     return buffer.toString();
   }
+
+  /// The whole log (every kept day, oldest first) as one text, for the
+  /// "Export" button - the file the office-PC viewer opens. Same lines as on
+  /// the phone, each day under an `=== YYYY-MM-DD ===` heading.
+  static Future<String> exportAllText() async {
+    final listed = await listLogDays();
+    final buffer = StringBuffer();
+    for (final day in listed.reversed) {
+      final content = await readDay(day);
+      if (content.trim().isEmpty) continue;
+      buffer.writeln('=== ${_dayKey(day)} ===');
+      buffer.write(content.endsWith('\n') ? content : '$content\n');
+      buffer.writeln();
+    }
+    return buffer.toString();
+  }
+
+  /// `rf_activity_log_YYYY-MM-DD.txt` (the day of the export).
+  static String exportFileName([DateTime? now]) => 'rf_activity_log_${_dayKey(now ?? DateTime.now())}.txt';
 
   static Future<String> logsDirectoryPath() async {
     final dir = await _logsDir();
