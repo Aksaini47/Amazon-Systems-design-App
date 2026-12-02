@@ -9,6 +9,7 @@ import '../services/draft_save_service.dart';
 import '../services/file_naming_service.dart';
 import '../services/local_storage_service.dart';
 import '../utils/debug_session_log.dart';
+import '../utils/draft_sessions.dart';
 import '../utils/order_id_input_formatter.dart';
 import '../theme/rf_colors.dart';
 import '../theme/rf_glass.dart';
@@ -199,103 +200,10 @@ class _LocalGalleryScreenState extends State<LocalGalleryScreen> with SingleTick
     });
   }
 
-  /// Group draft files into "sessions" so unsaved recordings show up as
-  /// single entries (1 video + its associated photos), matching the order-
-  /// card UI. Grouping rules:
-  ///   - Same mode prefix (PK_DRAFT or RT_DRAFT)
-  ///   - Modified-times within a 10-minute window of each other
-  ///   - Each session is anchored on a video (if present); orphan photos
-  ///     within the window join the nearest video's session, otherwise
-  ///     form their own photo-only session
-  ///
-  /// Session map fields:
-  ///   sessionId       — deterministic key (mode + earliest timestamp ms)
-  ///   mode            — 'PK' or 'RT'
-  ///   videoPath       — String? (null if photo-only session)
-  ///   photoPaths      — `List<String>`
-  ///   draftPaths      — `List<String>` of ALL files (used for delete-all)
-  ///   modifiedAt      — most recent file's modified time (ISO string)
-  ///   sizeBytes       — sum of all file sizes
-  ///   hasRecovered    — true if any file starts with RECOVERED_
-  List<Map<String, dynamic>> _groupDraftsBySession(List<Map<String, dynamic>> drafts) {
-    if (drafts.isEmpty) return [];
-    // Sort by modifiedAt ascending so the sweep can attach later files to
-    // earlier sessions when within the time window.
-    final sorted = List<Map<String, dynamic>>.from(drafts)
-      ..sort((a, b) => (a['modifiedAt'] as String).compareTo(b['modifiedAt'] as String));
-
-    String modeOf(String fileName) {
-      if (fileName.startsWith('PK_')) return 'PK';
-      if (fileName.startsWith('RT_')) return 'RT';
-      return 'UNKNOWN';
-    }
-
-    const windowMs = 10 * 60 * 1000;  // 10 minutes
-    final sessions = <Map<String, dynamic>>[];
-
-    for (final d in sorted) {
-      final fileName = d['fileName'] as String;
-      final mode = modeOf(fileName);
-      final isVideo = (d['kind'] as String) == 'video';
-      final modAtMs = DateTime.parse(d['modifiedAt'] as String).millisecondsSinceEpoch;
-      final isRecovered = fileName.startsWith('RECOVERED_');
-
-      // Find an existing session of same mode within window
-      Map<String, dynamic>? target;
-      for (final s in sessions) {
-        if (s['mode'] != mode) continue;
-        final firstMs = s['firstMs'] as int;
-        final lastMs = s['lastMs'] as int;
-        if ((modAtMs - lastMs).abs() <= windowMs ||
-            (modAtMs >= firstMs && modAtMs <= lastMs + windowMs)) {
-          target = s;
-          break;
-        }
-      }
-
-      if (target == null) {
-        target = {
-          'sessionId': '${mode}_$modAtMs',
-          'mode': mode,
-          'videoPath': null,
-          'photoPaths': <String>[],
-          'draftPaths': <String>[],
-          'firstMs': modAtMs,
-          'lastMs': modAtMs,
-          'sizeBytes': 0,
-          'hasRecovered': false,
-        };
-        sessions.add(target);
-      }
-
-      target['lastMs'] = (target['lastMs'] as int) < modAtMs ? modAtMs : target['lastMs'];
-      target['firstMs'] = (target['firstMs'] as int) > modAtMs ? modAtMs : target['firstMs'];
-      (target['draftPaths'] as List<String>).add(d['path'] as String);
-      target['sizeBytes'] = (target['sizeBytes'] as int) + (d['sizeBytes'] as int);
-      if (isRecovered) target['hasRecovered'] = true;
-
-      if (isVideo) {
-        // If multiple videos land in the window, keep the latest one as
-        // primary — older ones still appear as additional draftPaths for
-        // delete-all but only one video plays in the detail view.
-        target['videoPath'] = d['path'];
-      } else {
-        (target['photoPaths'] as List<String>).add(d['path'] as String);
-      }
-    }
-
-    // Convert firstMs/lastMs into a single modifiedAt ISO timestamp.
-    for (final s in sessions) {
-      final lastMs = s['lastMs'] as int;
-      s['modifiedAt'] = DateTime.fromMillisecondsSinceEpoch(lastMs).toIso8601String();
-      s.remove('firstMs');
-      s.remove('lastMs');
-    }
-
-    // Newest sessions first (matches order list ordering).
-    sessions.sort((a, b) => (b['modifiedAt'] as String).compareTo(a['modifiedAt'] as String));
-    return sessions;
-  }
+  /// Draft files grouped into sessions: one per recorded video, with its
+  /// photos (see [groupDraftSessions] for the rules and why).
+  List<Map<String, dynamic>> _groupDraftsBySession(List<Map<String, dynamic>> drafts) =>
+      groupDraftSessions(drafts);
 
   /// Generic confirmation dialog.
   Future<bool> _confirmDelete(String label) async {
