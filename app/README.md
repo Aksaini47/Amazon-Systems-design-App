@@ -13,7 +13,7 @@ on the phone (backend sync was removed in 2.0.0 patch 8).
   DAMAGED + DIFFERENT / EMPTY BOX) → claim photos when the verdict is not OK
   (contents, front, back, serial — optional — then the return label LAST, as
   the product is already in hand when the video stops) → scan the return label
-  (Order ID — Amazon `407-1234567-1234567` or the website's `RF-YYMMDD-NNNN`, e.g. `RF-261104-0004`, typed with the RF- shortcut; the tracking ID may be left blank, but a typed one needs 12+ digits or the exact format of India Post / DTDC / Shadowfax / Ekart / Xpressbees) →
+  (**either** an Order ID — Amazon `407-1234567-1234567` or the website's `RF-YYMMDD-NNNN`, e.g. `RF-261104-0004`, typed with the RF- shortcut — **or** a tracking ID (AWB) is enough to save; the order folder is named after the Order ID, or after the AWB when only that was read. A typed AWB needs 12+ digits or the exact format of India Post / DTDC / Shadowfax / Ekart / Xpressbees; a half-typed Order ID still blocks until fixed or cleared. Settings > Returns > Save needs = "Order ID" brings back the old rule) →
   saved to `{orderId}-RT/` with `claim_trigger` in `meta.json`.
   Sub-reasons (Amazon's SAFE-T wording) exist only inside DAMAGED (heavily
   damaged / minor damage / mildly used / heavily used) and DIFFERENT
@@ -21,7 +21,15 @@ on the phone (backend sync was removed in 2.0.0 patch 8).
   none. The main reason and its sub-reason are written together — `qc=` +
   `qc_sub=` on every activity-log line, `verdict` + `qc_sub_reasons` in
   `meta.json`.
-- Label screen (PK + RT): opens on the scanner chosen in Settings > Capture & QC > Label scanner - PK / Label scanner - RT (each Barcode unless changed); BARCODE is the live reader (a short strip frame, one barcode at a time); a floating BARCODE | TEXT switcher moves to OCR (3:4 frame) for torn/faded labels. The reader analyses every frame for Code128 / Code39 / QR only; "Camera not starting" + Retry appears only when the camera itself fails (no barcode in view just changes the hint), and Retry rebuilds the scanner from scratch. OCR AWBs are repaired by position (0/O, 1/I, 5/S ...) against the courier format, and a lettered or repaired OCR read waits for a SAVE tap instead of auto-saving. Both fields use the English keyboard, capitals only.
+- **Settings are arranged by mode**: General (resolution, frame rate, shutter
+  sounds, photo timestamp, Do Not Disturb while recording), Packing (PK),
+  Returns (RT), Storage & log. PK and RT each have their own frame ratio,
+  default zoom, microphone, **photo countdown** (Off / 3 / 5 / 10 s; PK = front
+  and back photos, RT = the claim photos; Off = tap CAPTURE for each), label
+  scanner, auto scan + delay and auto save; PK also has "Start video after
+  photos", RT has "Save needs". A mode never set keeps what it used before
+  (the old single values are read as fallbacks), Restore defaults clears all.
+- Label screen (PK + RT): opens on the scanner chosen in Settings > Packing (PK) / Returns (RT) > Label scanner (each Barcode unless changed); BARCODE is the live reader (a short strip frame, one barcode at a time); a floating BARCODE | TEXT switcher moves to OCR (3:4 frame) for torn/faded labels. The reader analyses every frame for Code128 / Code39 / QR only; "Camera not starting" + Retry appears only when the camera itself fails (no barcode in view just changes the hint), and Retry rebuilds the scanner from scratch. OCR AWBs are repaired by position (0/O, 1/I, 5/S ...) against the courier format, and a lettered or repaired OCR read waits for a SAVE tap instead of auto-saving. Both fields use the English keyboard, capitals only.
 - Activity log (Settings): opens on **Orders** — one card per order under each
   day, in plain words (result chip Saved / Draft / Problem, QC reason, AWB,
   video length); tap a card for the whole story, with the raw log lines

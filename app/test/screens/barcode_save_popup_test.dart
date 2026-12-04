@@ -124,6 +124,86 @@ void main() {
     });
   });
 
+  group('RT: Order ID or AWB, either one (Sir, 2026-12-04)', () {
+    testWidgets('a valid AWB alone saves, with the Order ID left blank', (tester) async {
+      await open(tester, CaptureMode.rt);
+      expect(saveEnabled(tester), isFalse, reason: 'nothing yet');
+      await type(tester, awbField(), '123456789012');
+      expect(saveEnabled(tester), isTrue);
+      expect(find.text('Order ID (or AWB)'), findsOneWidget);
+    });
+
+    testWidgets('a lettered courier AWB alone saves too; a short one does not', (tester) async {
+      await open(tester, CaptureMode.rt);
+      await type(tester, awbField(), 'EK123456789IN');
+      expect(saveEnabled(tester), isTrue);
+      await type(tester, awbField(), '12345');
+      expect(saveEnabled(tester), isFalse);
+    });
+
+    testWidgets('a half-typed or wrong Order ID still blocks, even beside a valid AWB', (tester) async {
+      await open(tester, CaptureMode.rt);
+      await type(tester, awbField(), '123456789012');
+      await type(tester, orderField(), '4071234');
+      expect(saveEnabled(tester), isFalse);
+      await type(tester, orderField(), '');
+      expect(saveEnabled(tester), isTrue);
+    });
+
+    testWidgets('the Order ID alone still saves', (tester) async {
+      await open(tester, CaptureMode.rt);
+      await type(tester, orderField(), orderId);
+      expect(saveEnabled(tester), isTrue);
+    });
+
+    testWidgets('SAVE with only the AWB hands back the AWB as the order name', (tester) async {
+      tester.view.physicalSize = const Size(1080, 2340);
+      tester.view.devicePixelRatio = 3;
+      addTearDown(tester.view.reset);
+      Map<String, String?>? result;
+      await tester.pumpWidget(MaterialApp(
+        theme: buildRfTheme(),
+        home: Builder(
+          builder: (context) => TextButton(
+            onPressed: () async => result = await Navigator.of(context).push<Map<String, String?>>(
+              MaterialPageRoute(builder: (_) => const BarcodeSavePopup(mode: CaptureMode.rt, startInBarcodeMode: false)),
+            ),
+            child: const Text('open'),
+          ),
+        ),
+      ));
+      await tester.tap(find.text('open'));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pump(const Duration(seconds: 1));
+      await type(tester, awbField(), '123456789012');
+      await tester.tap(find.widgetWithText(RfButton, 'SAVE'));
+      await tester.pump(const Duration(milliseconds: 600));
+      await tester.pump(const Duration(milliseconds: 600));
+      expect(result, isNotNull, reason: 'the popup closed with a result');
+      expect(result!['orderId'], '123456789012');
+      expect(result!['awb'], '123456789012');
+      expect(result!['idSource'], 'awb');
+    });
+
+    testWidgets('the setting "Order ID" brings the old rule back: an AWB alone does not save', (tester) async {
+      SharedPreferences.setMockInitialValues({'rt_save_rule': 'orderIdRequired'});
+      await open(tester, CaptureMode.rt);
+      await tester.pump(const Duration(milliseconds: 100));
+      await type(tester, awbField(), '123456789012');
+      expect(saveEnabled(tester), isFalse);
+      expect(find.text('Order ID *'), findsOneWidget);
+      await type(tester, orderField(), orderId);
+      expect(saveEnabled(tester), isTrue);
+    });
+
+    testWidgets('PK never takes an AWB alone', (tester) async {
+      await open(tester, CaptureMode.pk);
+      await type(tester, awbField(), '123456789012');
+      expect(saveEnabled(tester), isFalse);
+    });
+  });
+
   group('website order id RF-YYMMDD-NNNN', () {
     testWidgets('typed digits after the RF- shortcut make a saveable order id (RT, blank tracking)',
         (tester) async {

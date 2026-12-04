@@ -59,7 +59,22 @@ class _BarcodeSavePopupState extends State<BarcodeSavePopup> {
   // awbAllowsSave); PK takes any. Kept as state, like _isValid, so the SAVE
   // button follows every keystroke.
   late bool _awbOk = awbAllowsSave(widget.mode, '');
-  bool get _canSave => _isValid && _awbOk;
+
+  /// RT save rule (Settings > Returns). Default: Order ID OR AWB, either one.
+  RtSaveRule _rtRule = RtSaveRule.either;
+  bool get _rtEither => widget.mode == CaptureMode.rt && _rtRule == RtSaveRule.either;
+
+  /// RT "either" rule: a valid AWB with the Order ID left BLANK is enough to
+  /// save, and the order folder is then named after the AWB (Sir, 2026-12-04).
+  /// A half-typed or wrong Order ID still blocks - it has to be fixed or
+  /// cleared, so a typo is never saved away silently.
+  bool get _awbIsId {
+    if (!_rtEither || _orderIdController.text.trim().isNotEmpty) return false;
+    final awb = _awbController.text.trim();
+    return awb.isNotEmpty && isValidReturnAwb(awb);
+  }
+
+  bool get _canSave => (_isValid && _awbOk) || _awbIsId;
   String _lastAwbText = '';
 
   /// RT only: AWB candidates the scanner may pick — digits, at least 12.
@@ -283,9 +298,11 @@ class _BarcodeSavePopupState extends State<BarcodeSavePopup> {
       _barcodeMode = method == LabelScanMethod.barcode;
     }
     _autoLabelScan = await CameraSettingsService.getAutoLabelScanForMode(widget.mode);
-    _autoLabelSave = await CameraSettingsService.getAutoLabelSave();
-    _autoScanDelayMs = await CameraSettingsService.getAutoScanDelayMs();
+    _autoLabelSave = await CameraSettingsService.getAutoLabelSaveForMode(widget.mode);
+    _autoScanDelayMs = await CameraSettingsService.getAutoScanDelayMsForMode(widget.mode);
+    _rtRule = await CameraSettingsService.getRtSaveRule();
     _settingsLoaded = true;
+    if (mounted) setState(() {});
     unawaited(ActivityLogService.log(
       event: 'label_popup_open',
       mode: widget.mode,
@@ -400,6 +417,16 @@ class _BarcodeSavePopupState extends State<BarcodeSavePopup> {
         // another order's AWB is suspicious. Judged once the Order ID is
         // known, so a half-filled form never flashes a false alarm.
         warn = 'AWB $awb already saved under a different order';
+      }
+    }
+    if (warn == null && !_isValid && _awbIsId) {
+      // The AWB is the order's name here: it must not collide with a folder
+      // or with another order that carries the same AWB.
+      final storageKey = FileNamingService.orderFolderName(awb, widget.mode);
+      if (_existingOrderIds.contains(storageKey)) {
+        warn = 'AWB $awb already saved (${widget.mode.name.toUpperCase()})';
+      } else if (_awbOwners[awb]?.isNotEmpty ?? false) {
+        warn = 'AWB $awb already saved under another order';
       }
     }
     if (warn != _duplicateWarning) {
@@ -939,8 +966,11 @@ class _BarcodeSavePopupState extends State<BarcodeSavePopup> {
     if (!_canSave) return;
     var orderId = _orderIdController.text.trim();
     final awb = _awbController.text.trim();
+    // RT without a valid Order ID: the AWB names the order (folder, files).
+    final awbNamesOrder = !_isValid && _awbIsId;
+    if (awbNamesOrder) orderId = awb;
 
-    if (widget.mode == CaptureMode.rt) {
+    if (widget.mode == CaptureMode.rt && !awbNamesOrder) {
       final match = findNearMatch(orderId, _pkOrderIds);
       if (match != null) {
         final resolution = await _showMismatchDialog(orderId, match.candidate);
@@ -970,6 +1000,7 @@ class _BarcodeSavePopupState extends State<BarcodeSavePopup> {
       extra: {
         'verified': '${orderId == _verifiedOrderIdValue}',
         'auto_source': autoSource ?? 'manual',
+        if (awbNamesOrder) 'id_source': 'awb',
       },
     ));
     await _releaseHardware();
@@ -977,6 +1008,7 @@ class _BarcodeSavePopupState extends State<BarcodeSavePopup> {
     Navigator.pop(context, {
       'orderId': orderId,
       'awb': awb.isEmpty ? null : awb,
+      if (awbNamesOrder) 'idSource': 'awb',
     });
   }
 
@@ -1190,7 +1222,7 @@ class _BarcodeSavePopupState extends State<BarcodeSavePopup> {
                   const SizedBox(height: 8),
                 ],
                 _buildField(
-                  label: 'Order ID *',
+                  label: widget.mode == CaptureMode.rt && _rtEither ? 'Order ID (or AWB)' : 'Order ID *',
                   controller: _orderIdController,
                   hint: '407-1234567-1234567  or  RF-261104-0004',
                   labelAction: _buildRfPrefixButton(),
@@ -1510,8 +1542,10 @@ class _BarcodeSavePopupState extends State<BarcodeSavePopup> {
     final courier = returnLetteredCourierFor(typed);
     return _buildField(
       label: courier != null
-          ? 'AWB / Tracking (optional) — $courier'
-          : 'AWB / Tracking (optional) — 12+ digits or courier',
+          ? (_rtEither ? 'AWB / Tracking (or Order ID) — $courier' : 'AWB / Tracking (optional) — $courier')
+          : (_rtEither
+              ? 'AWB / Tracking (or Order ID) — 12+ digits or courier'
+              : 'AWB / Tracking (optional) — 12+ digits or courier'),
       controller: _awbController,
       hint: '123456789012  or  EK123456789IN',
       detected: _foundAwb,

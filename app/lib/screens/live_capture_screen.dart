@@ -144,8 +144,10 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> with TickerProvid
       (_session.videoPath != null && _camera != null);
 
   // Capture countdown duration from settings. 0 = manual capture mode.
+  // Per mode (Settings): PK = front/back photos, RT = claim photos.
   int _captureCountdownSec = 3;
-  bool _claimCountdownEnabled = true;
+  bool _pkAutoStartVideo = true;
+  bool _dndWhileRecording = true;
   String? _lastLoggedBuildBranch;
 
   // ─── RT claim-photo flow state ────────────────────────────────────────
@@ -185,11 +187,12 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> with TickerProvid
   Future<void> _loadSettings() async {
     _resolution = await CameraSettingsService.getResolution();
     _fps = await CameraSettingsService.getFps();
-    _micEnabled = await CameraSettingsService.getMicDefault();
+    _micEnabled = await CameraSettingsService.getMicDefaultForMode(widget.mode);
     _soundEnabled = await CameraSettingsService.getSound();
     _timestampOnPhotos = await CameraSettingsService.getTimestampImage();
-    _captureCountdownSec = await CameraSettingsService.getCaptureCountdown();
-    _claimCountdownEnabled = await CameraSettingsService.getClaimPhotoCountdown();
+    _captureCountdownSec = await CameraSettingsService.getCaptureCountdownForMode(widget.mode);
+    _pkAutoStartVideo = await CameraSettingsService.getPkAutoStartVideo();
+    _dndWhileRecording = await CameraSettingsService.getDndWhileRecording();
     _aspectRatio = await CameraSettingsService.getAspectDefaultForMode(widget.mode);
     _currentZoomIndex = await CameraSettingsService.getZoomDefaultForMode(widget.mode);
     if (mounted) setState(() {});
@@ -574,7 +577,10 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> with TickerProvid
 
     if (_phase == CapturePhase.stopped && !_isRecording) {
       if (widget.mode == CaptureMode.pk) {
-        if (_captureCountdownSec > 0) {
+        if (_tempPhotoPaths.containsKey(PhotoSide.front) && _tempPhotoPaths.containsKey(PhotoSide.back)) {
+          // Both photos are in (auto-start is off): this tap starts the video.
+          unawaited(_startRecording());
+        } else if (_captureCountdownSec > 0) {
           _startPhotoSequence();
         } else {
           _capturePkPhotoDirect();
@@ -701,6 +707,9 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> with TickerProvid
           _showCountdown = false;
           _phase = CapturePhase.stopped;
         });
+        // Settings > Packing > "Start video after photos": off = wait for the
+        // next tap (the banner says so).
+        if (!_pkAutoStartVideo) return;
         Future.delayed(const Duration(milliseconds: 300), () {
           if (mounted) _startRecording();
         });
@@ -723,7 +732,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> with TickerProvid
           _showCountdown = false;
           _phase = CapturePhase.stopped;
         });
-        if (isDirectMode) return;
+        if (isDirectMode || !_pkAutoStartVideo) return;
         Future.delayed(const Duration(milliseconds: 300), () {
           if (mounted) _startRecording();
         });
@@ -898,7 +907,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> with TickerProvid
   /// if user comes back without enabling, next record attempt re-prompts so
   /// they don't get stuck.
   Future<bool> _maybePromptDndPermission() async {
-    if (!mounted) return true;
+    if (!mounted || !_dndWhileRecording) return true;
     try {
       // Already granted in system settings? proceed silently.
       final granted = await DndService.isPermissionGranted();
@@ -987,6 +996,12 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> with TickerProvid
   Future<void> _enableRecordingMode() async {
     try {
       await WakelockPlus.enable();
+
+      // Settings > "Do Not Disturb while recording" (default on).
+      if (!_dndWhileRecording) {
+        _previousDndFilter = null;
+        return;
+      }
 
       // Save current filter so _disableRecordingMode can restore it exactly,
       // then switch to total silence. PRIORITY mode was tried first, but its
@@ -1423,7 +1438,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> with TickerProvid
     if (_isCameraTransitioning) return; // Don't toggle mid-init (button is disabled in UI)
 
     _micEnabled = !_micEnabled;
-    await CameraSettingsService.setMicDefault(_micEnabled);
+    await CameraSettingsService.setMicDefaultForMode(widget.mode, _micEnabled);
     setState(() {});  // Flip the icon/label immediately
 
     // Tear down current controller, then re-init. enableAudio is baked into
@@ -1738,7 +1753,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> with TickerProvid
     _skipCurrentClaimPhoto = false;
     _nextPhotoSide = side;
 
-    if (_claimCountdownEnabled && _captureCountdownSec > 0) {
+    if (_captureCountdownSec > 0) {
       await _captureClaimPhotoWithCountdown(side);
       return;
     }
@@ -2764,7 +2779,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> with TickerProvid
           // instruction at all times and a single tap triggers the action.
           if (!_isRecording
               && widget.mode == CaptureMode.pk
-              && _captureCountdownSec <= 0
+              && (_captureCountdownSec <= 0 || !_pkAutoStartVideo)
               && _phase == CapturePhase.stopped
               && !_showCountdown
               && !_inClaimFlow)

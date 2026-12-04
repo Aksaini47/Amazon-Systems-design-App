@@ -22,35 +22,45 @@ class SettingsScreen extends StatefulWidget {
   State<SettingsScreen> createState() => _SettingsScreenState();
 }
 
+/// One mode's (PK or RT) settings, loaded together and edited in place.
+class _ModePrefs {
+  double aspect = CameraSettingsService.aspectFull;
+  int zoom = 0;
+  bool mic = false;
+  int countdown = 3;
+  LabelScanMethod scanMethod = LabelScanMethod.barcode;
+  bool autoScan = false;
+  int autoScanDelayMs = 900;
+  bool autoSave = true;
+}
+
 class _SettingsScreenState extends State<SettingsScreen> {
-  // Camera settings
+  // Shared by both modes
   ResolutionPreset _resolution = ResolutionPreset.veryHigh;
   int _fps = 60;
   bool _sound = true;
   bool _timestampImage = false;
-  // Default mic state when entering camera
-  bool _micDefault = false;
-  bool _autoLabelScanPk = false;
-  bool _autoLabelScanRt = false;
-  int _autoScanDelayMs = 900;
-  bool _autoLabelSave = true;
-  LabelScanMethod _scanMethodPk = LabelScanMethod.barcode;
-  LabelScanMethod _scanMethodRt = LabelScanMethod.barcode;
-  bool _claimPhotoCountdown = false;
-  // New: capture countdown (0=manual, 3/5/10=seconds)
-  int _captureCountdown = 3;
-  // Per-mode aspect ratio default (9/16 = 16:9 portrait, 3/4 = 3:4, 1.0 = 1:1)
-  double _aspectDefaultPk = CameraSettingsService.aspectFull;
-  double _aspectDefaultRt = CameraSettingsService.aspectFull;
-  // Per-mode zoom default (0=1x, 1=2x, 2=3x)
-  int _zoomDefaultPk = 0;
-  int _zoomDefaultRt = 0;
+  bool _dndWhileRecording = true;
+
+  // Per mode - Packing (PK) and Returns (RT)
+  final Map<CaptureMode, _ModePrefs> _mode = {
+    CaptureMode.pk: _ModePrefs(),
+    CaptureMode.rt: _ModePrefs(),
+  };
+  bool _pkAutoStartVideo = true;
+  RtSaveRule _rtSaveRule = RtSaveRule.either;
+
   // Storage path settings
   String _selectedStoragePath = CameraSettingsService.storageDefault;
 
   // Accordion state — one section open at a time; null = all collapsed, which
   // is how the page opens (a readable index of summaries).
   String? _openSection;
+
+  static const _general = 'General';
+  static const _packing = 'Packing (PK)';
+  static const _returns = 'Returns (RT)';
+  static const _storage = 'Storage & log';
 
   @override
   void initState() {
@@ -63,19 +73,21 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _fps = await CameraSettingsService.getFps();
     _sound = await CameraSettingsService.getSound();
     _timestampImage = await CameraSettingsService.getTimestampImage();
-    _micDefault = await CameraSettingsService.getMicDefault();
-    _captureCountdown = await CameraSettingsService.getCaptureCountdown();
-    _aspectDefaultPk = await CameraSettingsService.getAspectDefaultForMode(CaptureMode.pk);
-    _aspectDefaultRt = await CameraSettingsService.getAspectDefaultForMode(CaptureMode.rt);
-    _zoomDefaultPk = await CameraSettingsService.getZoomDefaultForMode(CaptureMode.pk);
-    _zoomDefaultRt = await CameraSettingsService.getZoomDefaultForMode(CaptureMode.rt);
-    _autoLabelScanPk = await CameraSettingsService.getAutoLabelScanForMode(CaptureMode.pk);
-    _autoLabelScanRt = await CameraSettingsService.getAutoLabelScanForMode(CaptureMode.rt);
-    _autoScanDelayMs = await CameraSettingsService.getAutoScanDelayMs();
-    _autoLabelSave = await CameraSettingsService.getAutoLabelSave();
-    _scanMethodPk = await CameraSettingsService.getDefaultScanMethodForMode(CaptureMode.pk);
-    _scanMethodRt = await CameraSettingsService.getDefaultScanMethodForMode(CaptureMode.rt);
-    _claimPhotoCountdown = await CameraSettingsService.getClaimPhotoCountdown();
+    _dndWhileRecording = await CameraSettingsService.getDndWhileRecording();
+    for (final entry in _mode.entries) {
+      final m = entry.key;
+      final p = entry.value;
+      p.aspect = await CameraSettingsService.getAspectDefaultForMode(m);
+      p.zoom = await CameraSettingsService.getZoomDefaultForMode(m);
+      p.mic = await CameraSettingsService.getMicDefaultForMode(m);
+      p.countdown = await CameraSettingsService.getCaptureCountdownForMode(m);
+      p.scanMethod = await CameraSettingsService.getDefaultScanMethodForMode(m);
+      p.autoScan = await CameraSettingsService.getAutoLabelScanForMode(m);
+      p.autoScanDelayMs = await CameraSettingsService.getAutoScanDelayMsForMode(m);
+      p.autoSave = await CameraSettingsService.getAutoLabelSaveForMode(m);
+    }
+    _pkAutoStartVideo = await CameraSettingsService.getPkAutoStartVideo();
+    _rtSaveRule = await CameraSettingsService.getRtSaveRule();
     _selectedStoragePath = await CameraSettingsService.getStoragePath();
     if (mounted) setState(() {});
   }
@@ -91,15 +103,21 @@ class _SettingsScreenState extends State<SettingsScreen> {
     setState(() => _openSection = _openSection == key ? null : key);
   }
 
+  static String _countdownLabel(int s) => s == 0 ? 'manual' : '${s}s';
+
   /// Short summary shown on a collapsed section header — so the index is
   /// still informative without expanding (standard settings-app pattern).
   String _summaryFor(String key) {
     switch (key) {
-      case 'Camera':
+      case _general:
         return '${_resolutionLabel(_resolution)} · $_fps fps';
-      case 'Capture & QC':
-        return _captureCountdown == 0 ? 'Manual capture' : '${_captureCountdown}s countdown';
-      case 'Storage':
+      case _packing:
+        final p = _mode[CaptureMode.pk]!;
+        return 'photos ${_countdownLabel(p.countdown)} · ${p.scanMethod == LabelScanMethod.barcode ? 'barcode' : 'OCR'}';
+      case _returns:
+        final p = _mode[CaptureMode.rt]!;
+        return 'photos ${_countdownLabel(p.countdown)} · ${p.scanMethod == LabelScanMethod.barcode ? 'barcode' : 'OCR'}';
+      case _storage:
         return _selectedStoragePath.isNotEmpty
             ? _selectedStoragePath.split('/').last
             : 'Not set';
@@ -117,6 +135,153 @@ class _SettingsScreenState extends State<SettingsScreen> {
         ResolutionPreset.max => 'Max',
       };
 
+  /// The rows both modes have, in the same order, each stored under its own
+  /// mode.
+  List<Widget> _modeRows(CaptureMode mode) {
+    final p = _mode[mode]!;
+    final isPk = mode == CaptureMode.pk;
+    return [
+      _buildRow(
+        label: 'Frame ratio',
+        subtitle: isPk ? 'Default aspect for packing sessions' : 'Default aspect for return sessions',
+        isFirst: true,
+        trailing: _buildDropdown<double>(
+          value: CameraSettingsService.normalizeAspect(p.aspect),
+          items: {
+            CameraSettingsService.aspectFull: '16:9',
+            CameraSettingsService.aspect34: '3:4',
+            CameraSettingsService.aspect11: '1:1',
+          },
+          onChanged: (v) {
+            setState(() => p.aspect = v);
+            CameraSettingsService.setAspectDefaultForMode(mode, v);
+          },
+        ),
+      ),
+      _buildRow(
+        label: 'Default zoom',
+        trailing: _buildDropdown<int>(
+          value: p.zoom,
+          items: const {0: '1×', 1: '2×', 2: '3×'},
+          onChanged: (v) {
+            setState(() => p.zoom = v);
+            CameraSettingsService.setZoomDefaultForMode(mode, v);
+          },
+        ),
+      ),
+      _buildRow(
+        label: 'Microphone',
+        subtitle: 'Start with the mic on',
+        trailing: _buildSwitch(
+          value: p.mic,
+          onChanged: (v) {
+            setState(() => p.mic = v);
+            CameraSettingsService.setMicDefaultForMode(mode, v);
+          },
+        ),
+      ),
+      _buildRow(
+        label: 'Photo countdown',
+        subtitle: isPk
+            ? 'Before the front and back photos. Off = tap CAPTURE for each'
+            : 'Before each return photo. Off = tap CAPTURE for each',
+        trailing: _buildDropdown<int>(
+          value: CameraSettingsService.countdownChoices.contains(p.countdown) ? p.countdown : 3,
+          items: const {0: 'Off', 3: '3 sec', 5: '5 sec', 10: '10 sec'},
+          onChanged: (v) {
+            setState(() => p.countdown = v);
+            CameraSettingsService.setCaptureCountdownForMode(mode, v);
+          },
+        ),
+      ),
+      if (isPk)
+        _buildRow(
+          label: 'Start video after photos',
+          subtitle: 'Record by itself once front and back are taken. Off = tap to start',
+          trailing: _buildSwitch(
+            value: _pkAutoStartVideo,
+            onChanged: (v) {
+              setState(() => _pkAutoStartVideo = v);
+              CameraSettingsService.setPkAutoStartVideo(v);
+            },
+          ),
+        )
+      else ...[
+        _buildRow(
+          label: 'Return images by QC',
+          subtitle: 'QC OK: no photos. Damaged or different: contents, front, back, serial (optional), then the return label last. Fixed by design.',
+          trailing: const Icon(Icons.lock_outline_rounded, size: 18, color: RfColors.textMuted),
+        ),
+        _buildRow(
+          label: 'Save needs',
+          subtitle: _rtSaveRule == RtSaveRule.either
+              ? 'Order ID or AWB - one is enough; the folder is named after it (Order ID first)'
+              : 'A valid Order ID; the AWB is optional',
+          trailing: _buildDropdown<RtSaveRule>(
+            value: _rtSaveRule,
+            items: const {
+              RtSaveRule.either: 'Either one',
+              RtSaveRule.orderIdRequired: 'Order ID',
+            },
+            onChanged: (v) {
+              setState(() => _rtSaveRule = v);
+              CameraSettingsService.setRtSaveRule(v);
+            },
+          ),
+        ),
+      ],
+      _buildRow(
+        label: 'Label scanner',
+        subtitle: 'What the label screen opens with. BARCODE | TEXT on that screen still switches it for one label.',
+        trailing: _buildDropdown<LabelScanMethod>(
+          value: p.scanMethod,
+          items: const {
+            LabelScanMethod.barcode: 'Barcode',
+            LabelScanMethod.text: 'OCR (text)',
+          },
+          onChanged: (v) {
+            setState(() => p.scanMethod = v);
+            CameraSettingsService.setDefaultScanMethodForMode(mode, v);
+          },
+        ),
+      ),
+      _buildRow(
+        label: 'Auto scan',
+        subtitle: 'Scan the label once when the Order ID popup opens',
+        trailing: _buildSwitch(
+          value: p.autoScan,
+          onChanged: (v) {
+            setState(() => p.autoScan = v);
+            CameraSettingsService.setAutoLabelScanForMode(mode, v);
+          },
+        ),
+      ),
+      _buildRow(
+        label: 'Auto scan delay',
+        subtitle: 'Wait before auto-scanning the label',
+        trailing: _buildDropdown<int>(
+          value: const [500, 900, 1200, 1500, 2000].contains(p.autoScanDelayMs) ? p.autoScanDelayMs : 900,
+          items: const {500: '0.5s', 900: '0.9s', 1200: '1.2s', 1500: '1.5s', 2000: '2s'},
+          onChanged: (v) {
+            setState(() => p.autoScanDelayMs = v);
+            CameraSettingsService.setAutoScanDelayMsForMode(mode, v);
+          },
+        ),
+      ),
+      _buildRow(
+        label: 'Auto save after scan',
+        subtitle: 'Save and close the label popup as soon as both Order ID and AWB are read',
+        trailing: _buildSwitch(
+          value: p.autoSave,
+          onChanged: (v) {
+            setState(() => p.autoSave = v);
+            CameraSettingsService.setAutoLabelSaveForMode(mode, v);
+          },
+        ),
+      ),
+    ];
+  }
+
   @override
   Widget build(BuildContext context) {
     return RfGlassScaffold(
@@ -127,12 +292,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             _buildAccordionSection(
-              icon: Icons.videocam_outlined,
-              label: 'Camera',
-              sectionKey: 'Camera',
+              icon: Icons.tune_rounded,
+              label: _general,
+              sectionKey: _general,
               children: [
                 _buildRow(
                   label: 'Resolution',
+                  subtitle: 'Both modes',
                   isFirst: true,
                   trailing: _buildDropdown<ResolutionPreset>(
                     value: _resolution,
@@ -161,60 +327,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   ),
                 ),
                 _buildRow(
-                  label: 'PK frame ratio',
-                  subtitle: 'Default aspect for packing sessions',
-                  trailing: _buildDropdown<double>(
-                    value: CameraSettingsService.normalizeAspect(_aspectDefaultPk),
-                    items: {
-                      CameraSettingsService.aspectFull: '16:9',
-                      CameraSettingsService.aspect34: '3:4',
-                      CameraSettingsService.aspect11: '1:1',
-                    },
-                    onChanged: (v) {
-                      setState(() => _aspectDefaultPk = v);
-                      CameraSettingsService.setAspectDefaultForMode(CaptureMode.pk, v);
-                    },
-                  ),
-                ),
-                _buildRow(
-                  label: 'RT frame ratio',
-                  subtitle: 'Default aspect for return sessions',
-                  trailing: _buildDropdown<double>(
-                    value: CameraSettingsService.normalizeAspect(_aspectDefaultRt),
-                    items: {
-                      CameraSettingsService.aspectFull: '16:9',
-                      CameraSettingsService.aspect34: '3:4',
-                      CameraSettingsService.aspect11: '1:1',
-                    },
-                    onChanged: (v) {
-                      setState(() => _aspectDefaultRt = v);
-                      CameraSettingsService.setAspectDefaultForMode(CaptureMode.rt, v);
-                    },
-                  ),
-                ),
-                _buildRow(
-                  label: 'PK default zoom',
-                  trailing: _buildDropdown<int>(
-                    value: _zoomDefaultPk,
-                    items: const {0: '1×', 1: '2×', 2: '3×'},
-                    onChanged: (v) {
-                      setState(() => _zoomDefaultPk = v);
-                      CameraSettingsService.setZoomDefaultForMode(CaptureMode.pk, v);
-                    },
-                  ),
-                ),
-                _buildRow(
-                  label: 'RT default zoom',
-                  trailing: _buildDropdown<int>(
-                    value: _zoomDefaultRt,
-                    items: const {0: '1×', 1: '2×', 2: '3×'},
-                    onChanged: (v) {
-                      setState(() => _zoomDefaultRt = v);
-                      CameraSettingsService.setZoomDefaultForMode(CaptureMode.rt, v);
-                    },
-                  ),
-                ),
-                _buildRow(
                   label: 'Shutter sounds',
                   subtitle: 'Play a sound when capturing or starting a recording',
                   trailing: _buildSwitch(
@@ -222,88 +334,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     onChanged: (v) {
                       setState(() => _sound = v);
                       CameraSettingsService.setSound(v);
-                    },
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 12),
-            _buildAccordionSection(
-              icon: Icons.tune_rounded,
-              label: 'Capture & QC',
-              sectionKey: 'Capture & QC',
-              children: [
-                _buildRow(
-                  label: 'Microphone default',
-                  subtitle: 'Start PK/RT sessions with the mic on',
-                  isFirst: true,
-                  trailing: _buildSwitch(
-                    value: _micDefault,
-                    onChanged: (v) {
-                      setState(() => _micDefault = v);
-                      CameraSettingsService.setMicDefault(v);
-                    },
-                  ),
-                ),
-                _buildRow(
-                  label: 'Photo countdown',
-                  trailing: _buildDropdown<int>(
-                    value: _captureCountdown,
-                    items: const {
-                      0: 'Off',
-                      3: '3 sec',
-                      5: '5 sec',
-                      10: '10 sec',
-                    },
-                    onChanged: (v) {
-                      setState(() => _captureCountdown = v);
-                      CameraSettingsService.setCaptureCountdown(v);
-                    },
-                  ),
-                ),
-                _buildRow(
-                  label: 'RT claim photo countdown',
-                  subtitle: 'Countdown before each return photo',
-                  trailing: _buildSwitch(
-                    value: _claimPhotoCountdown,
-                    onChanged: (v) {
-                      setState(() => _claimPhotoCountdown = v);
-                      CameraSettingsService.setClaimPhotoCountdown(v);
-                    },
-                  ),
-                ),
-                _buildRow(
-                  label: 'Return images by QC',
-                  subtitle: 'QC OK: no photos. Damaged or different: contents, front, back, serial (optional), then the return label last. Fixed by design.',
-                  trailing: const Icon(Icons.lock_outline_rounded, size: 18, color: RfColors.textMuted),
-                ),
-                _buildRow(
-                  label: 'Label scanner — PK',
-                  subtitle: 'What the label screen opens with for packing. BARCODE | TEXT on that screen still switches it for one label.',
-                  trailing: _buildDropdown<LabelScanMethod>(
-                    value: _scanMethodPk,
-                    items: const {
-                      LabelScanMethod.barcode: 'Barcode',
-                      LabelScanMethod.text: 'OCR (text)',
-                    },
-                    onChanged: (v) {
-                      setState(() => _scanMethodPk = v);
-                      CameraSettingsService.setDefaultScanMethodForMode(CaptureMode.pk, v);
-                    },
-                  ),
-                ),
-                _buildRow(
-                  label: 'Label scanner — RT',
-                  subtitle: 'What the label screen opens with for returns.',
-                  trailing: _buildDropdown<LabelScanMethod>(
-                    value: _scanMethodRt,
-                    items: const {
-                      LabelScanMethod.barcode: 'Barcode',
-                      LabelScanMethod.text: 'OCR (text)',
-                    },
-                    onChanged: (v) {
-                      setState(() => _scanMethodRt = v);
-                      CameraSettingsService.setDefaultScanMethodForMode(CaptureMode.rt, v);
                     },
                   ),
                 ),
@@ -319,47 +349,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   ),
                 ),
                 _buildRow(
-                  label: 'Auto scan — PK',
-                  subtitle: 'Scan the label once when the Order ID popup opens (packing)',
+                  label: 'Do Not Disturb while recording',
+                  subtitle: 'Blocks calls and notifications during a recording (needs the Do Not Disturb permission)',
                   trailing: _buildSwitch(
-                    value: _autoLabelScanPk,
+                    value: _dndWhileRecording,
                     onChanged: (v) {
-                      setState(() => _autoLabelScanPk = v);
-                      CameraSettingsService.setAutoLabelScanForMode(CaptureMode.pk, v);
-                    },
-                  ),
-                ),
-                _buildRow(
-                  label: 'Auto scan — RT',
-                  subtitle: 'Scan the label once when the Order ID popup opens (returns)',
-                  trailing: _buildSwitch(
-                    value: _autoLabelScanRt,
-                    onChanged: (v) {
-                      setState(() => _autoLabelScanRt = v);
-                      CameraSettingsService.setAutoLabelScanForMode(CaptureMode.rt, v);
-                    },
-                  ),
-                ),
-                _buildRow(
-                  label: 'Auto scan delay',
-                  subtitle: 'Wait before auto-scanning the label',
-                  trailing: _buildDropdown<int>(
-                    value: _autoScanDelayMs,
-                    items: const {500: '0.5s', 900: '0.9s', 1200: '1.2s', 1500: '1.5s', 2000: '2s'},
-                    onChanged: (v) {
-                      setState(() => _autoScanDelayMs = v);
-                      CameraSettingsService.setAutoScanDelayMs(v);
-                    },
-                  ),
-                ),
-                _buildRow(
-                  label: 'Auto save after scan',
-                  subtitle: 'Save and close the label popup as soon as both Order ID and AWB are read',
-                  trailing: _buildSwitch(
-                    value: _autoLabelSave,
-                    onChanged: (v) {
-                      setState(() => _autoLabelSave = v);
-                      CameraSettingsService.setAutoLabelSave(v);
+                      setState(() => _dndWhileRecording = v);
+                      CameraSettingsService.setDndWhileRecording(v);
                     },
                   ),
                 ),
@@ -367,9 +363,23 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
             const SizedBox(height: 12),
             _buildAccordionSection(
+              icon: Icons.inventory_2_outlined,
+              label: _packing,
+              sectionKey: _packing,
+              children: _modeRows(CaptureMode.pk),
+            ),
+            const SizedBox(height: 12),
+            _buildAccordionSection(
+              icon: Icons.assignment_return_outlined,
+              label: _returns,
+              sectionKey: _returns,
+              children: _modeRows(CaptureMode.rt),
+            ),
+            const SizedBox(height: 12),
+            _buildAccordionSection(
               icon: Icons.folder_outlined,
-              label: 'Storage',
-              sectionKey: 'Storage',
+              label: _storage,
+              sectionKey: _storage,
               children: [
                 _buildRow(
                   label: 'Storage location',

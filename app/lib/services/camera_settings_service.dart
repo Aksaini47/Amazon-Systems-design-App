@@ -11,7 +11,19 @@ enum LabelScanMethod {
   text,
 }
 
+/// What an RT (return) order needs before it can be saved.
+enum RtSaveRule {
+  /// Order ID OR AWB - either one is enough; the folder is named after the
+  /// one that was read (the Order ID when both are). Sir, 2026-12-04.
+  either,
+
+  /// The older rule: a valid Order ID is required, the AWB is optional.
+  orderIdRequired,
+}
+
 class CameraSettingsService {
+  static String _suffix(CaptureMode mode) => mode == CaptureMode.pk ? 'pk' : 'rt';
+
   // --- Storage Path ---
   static const String storageDefault = '/storage/emulated/0/Movies/RepairFully';
 
@@ -63,6 +75,20 @@ class CameraSettingsService {
   static Future<void> setMicDefault(bool val) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool('mic_default', val);
+  }
+
+  // --- Mic default, PER MODE (Sir, 2026-12-04). A mode never set falls back
+  // to the single global value above (read-only legacy).
+  static Future<bool> getMicDefaultForMode(CaptureMode mode) async {
+    final prefs = await SharedPreferences.getInstance();
+    final key = 'mic_default_${_suffix(mode)}';
+    if (prefs.containsKey(key)) return prefs.getBool(key) ?? false;
+    return getMicDefault();
+  }
+
+  static Future<void> setMicDefaultForMode(CaptureMode mode, bool val) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool('mic_default_${_suffix(mode)}', val);
   }
 
   // --- Shutter/Record sounds ---
@@ -171,6 +197,18 @@ class CameraSettingsService {
     await prefs.setInt('auto_scan_delay_ms', ms);
   }
 
+  static Future<int> getAutoScanDelayMsForMode(CaptureMode mode) async {
+    final prefs = await SharedPreferences.getInstance();
+    final key = 'auto_scan_delay_ms_${_suffix(mode)}';
+    if (prefs.containsKey(key)) return prefs.getInt(key) ?? 900;
+    return getAutoScanDelayMs();
+  }
+
+  static Future<void> setAutoScanDelayMsForMode(CaptureMode mode, int ms) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setInt('auto_scan_delay_ms_${_suffix(mode)}', ms);
+  }
+
   // --- Label scan popup: save + close as soon as Order ID AND AWB are both
   // read (default on). Only scan results trigger it, never typing. ---
   static Future<bool> getAutoLabelSave() async {
@@ -181,6 +219,18 @@ class CameraSettingsService {
   static Future<void> setAutoLabelSave(bool val) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool('auto_label_save', val);
+  }
+
+  static Future<bool> getAutoLabelSaveForMode(CaptureMode mode) async {
+    final prefs = await SharedPreferences.getInstance();
+    final key = 'auto_label_save_${_suffix(mode)}';
+    if (prefs.containsKey(key)) return prefs.getBool(key) ?? true;
+    return getAutoLabelSave();
+  }
+
+  static Future<void> setAutoLabelSaveForMode(CaptureMode mode, bool val) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool('auto_label_save_${_suffix(mode)}', val);
   }
 
   // --- RT claim photos: use Photo Countdown setting (was always-on pre v1.0.3+4) ---
@@ -203,6 +253,65 @@ class CameraSettingsService {
   static Future<void> setCaptureCountdown(int seconds) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setInt('capture_countdown', seconds);
+  }
+
+  // --- Photo countdown, PER MODE (Sir, 2026-12-04): PK = the front/back
+  // photos before the recording, RT = the claim photos after it. 0 = manual
+  // (tap CAPTURE). A mode never set falls back to the earlier settings, so
+  // nobody's behaviour changes on upgrade: PK takes the old shared value
+  // (default 3 s); RT took a countdown only when the old "RT claim photo
+  // countdown" switch was on, so without it RT stays manual.
+  static const List<int> countdownChoices = [0, 3, 5, 10];
+
+  static Future<int> getCaptureCountdownForMode(CaptureMode mode) async {
+    final prefs = await SharedPreferences.getInstance();
+    final key = 'capture_countdown_${_suffix(mode)}';
+    final stored = prefs.getInt(key);
+    if (stored != null) return stored < 0 ? 0 : stored;
+    final legacy = await getCaptureCountdown();
+    if (mode == CaptureMode.rt && !await getClaimPhotoCountdown()) return 0;
+    return legacy;
+  }
+
+  static Future<void> setCaptureCountdownForMode(CaptureMode mode, int seconds) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setInt('capture_countdown_${_suffix(mode)}', seconds < 0 ? 0 : seconds);
+  }
+
+  // --- PK: start the video by itself once front + back photos are taken
+  // (the flow so far; now a choice). ---
+  static Future<bool> getPkAutoStartVideo() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getBool('pk_auto_start_video') ?? true;
+  }
+
+  static Future<void> setPkAutoStartVideo(bool val) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool('pk_auto_start_video', val);
+  }
+
+  // --- RT: what is needed to save (default: Order ID or AWB, either) ---
+  static Future<RtSaveRule> getRtSaveRule() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getString('rt_save_rule') == RtSaveRule.orderIdRequired.name
+        ? RtSaveRule.orderIdRequired
+        : RtSaveRule.either;
+  }
+
+  static Future<void> setRtSaveRule(RtSaveRule rule) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString('rt_save_rule', rule.name);
+  }
+
+  // --- Do Not Disturb while recording (default on; needs the DND permission) ---
+  static Future<bool> getDndWhileRecording() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getBool('dnd_while_recording') ?? true;
+  }
+
+  static Future<void> setDndWhileRecording(bool val) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool('dnd_while_recording', val);
   }
 
   // --- Aspect ratio default (stored as width/height of portrait ratio) ---
@@ -295,6 +404,15 @@ class CameraSettingsService {
     await prefs.remove('auto_label_save');
     await prefs.remove('claim_photo_countdown');
     await prefs.remove('mandatory_return_images');
+    for (final m in const ['pk', 'rt']) {
+      await prefs.remove('capture_countdown_$m');
+      await prefs.remove('mic_default_$m');
+      await prefs.remove('auto_scan_delay_ms_$m');
+      await prefs.remove('auto_label_save_$m');
+    }
+    await prefs.remove('pk_auto_start_video');
+    await prefs.remove('rt_save_rule');
+    await prefs.remove('dnd_while_recording');
   }
 
   // --- Storage Path ---
