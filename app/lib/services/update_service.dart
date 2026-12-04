@@ -37,7 +37,7 @@ class UpdateService {
   /// changelog already display?"; everything before the colon is the
   /// associated release version.
   static const String latestChangelog =
-      '2.1.0+14:30 - Activity log: every app run now has a session ID, and a new Export button saves the whole log as one .txt for the office-PC viewer (tools/activity_log_viewer.html).';
+      '2.1.0+14:31 - Settings are now arranged by mode (General / Packing / Returns). Photo countdown is separate for PK and RT, and more options can be set per mode. Returns can now be saved with just an Order ID or just an AWB; the folder is named after it.';
 
   static const _kLastSeenPatchKey = 'shorebird_last_seen_patch_v1';
   static const _kLastSeenBuildKey = 'shorebird_last_seen_build_v1';
