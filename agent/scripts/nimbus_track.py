@@ -126,7 +126,14 @@ def parse(awb: str, html: str, order: str | None = None) -> dict:
     for ev in res["events"]:
         loc, remark = split_loc_remark(" ".join(ev.pop("parts")))
         ev["location"], ev["remark"] = loc, remark
+    return _finish(res, order)
+
+
+def _finish(res: dict, order: str | None) -> dict:
+    """Shared state classification from res[events] (newest first) + res[status_label]; used by the public-page parser and the Partner-API parser."""
     ev0 = res["events"][0] if res["events"] else None
+    ofd = [e["at"] for e in res["events"] if re.search(r"out for delivery", e["remark"], re.I)]      # Sir 2026-10-28 courier-charge gate: events are newest first
+    res["first_ofd_at"] = ofd[-1] if ofd else None
     if ev0:
         res["latest"] = ev0
         last = datetime.strptime(ev0["at"], "%b %d, %Y %H:%M").replace(tzinfo=IST)
@@ -159,6 +166,31 @@ def parse(awb: str, html: str, order: str | None = None) -> dict:
     if order and res["order_id"] and order != res["order_id"]:
         res["state"] = "ORDER_MISMATCH"; res["notes"].append(f"tracker order id {res['order_id']} != expected {order}")
     return res
+
+
+def parse_api(awb: str, data: dict, order: str | None = None) -> dict:
+    """Same result dict as parse(), built from the Nimbus Partner API v2 GET /v2/tracking/{awb} payload (Sir 2026-11-03: no login, no public page)."""
+    res: dict = {"awb": awb, "state": "UNKNOWN", "courier": (data.get("shipment") or {}).get("courierName"), "order_id": data.get("orderNumber"), "placed_on": None,
+                 "status_label": (data.get("latest") or {}).get("shipStatus"), "events": [], "latest": None, "delivered_at": None, "delivery_verified": None,
+                 "days_since_last_scan": None, "notes": []}
+    fmt = lambda ts: datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone(IST).strftime("%b %d, %Y %H:%M")
+    for sc in data.get("scans") or []:                                   # API scans are newest first, like the public page
+        res["events"].append({"at": fmt(sc["timestamp"]), "location": sc.get("location") or "", "remark": sc.get("remark") or sc.get("status") or ""})
+    return _finish(res, order)
+
+
+def track_facts(awb: str, order: str | None = None) -> dict:
+    """Tracking facts for one AWB: Partner API first (needs the viewer key in .env), public tracker page as the fallback."""
+    try:
+        import nimbus_api
+        r = nimbus_api.track(awb)
+        if r.get("success") and r.get("data"):
+            out = parse_api(awb, r["data"], order); out["source"] = "api"; return out
+        if r.get("http") not in (None, 404):
+            raise RuntimeError(f"api http {r.get('http')}")
+    except Exception as e:
+        print("NIMBUS_API_FALLBACK:", repr(e)[:100], file=sys.stderr)
+    out = parse(awb, fetch(awb), order); out["source"] = "public"; return out
 
 
 def cmd_track(args: list[str]) -> int:

@@ -17,6 +17,7 @@ import io
 import json
 import re
 import sys
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -31,7 +32,8 @@ AMZ_SEARCH = ("https://sellercentral.amazon.in/orders-api/search?limit=100&offse
 
 CANCELLED = {"cancelled", "canceled"}
 RTO_INFO = {"rto", "rto in transit", "rto delivered", "rto initiated", "rto undelivered", "exception", "undelivered", "ndr"}      # expected when the buyer refused: no alert
-PRE_PICKUP = {"booked", "pending pickup", "pickup scheduled", "manifested", "new", "ready to ship", "pickup pending", "awb assigned", "processing"}
+PRE_PICKUP = {"booked", "pending pickup", "pickup scheduled", "manifested", "new", "ready to ship", "pickup pending", "awb assigned", "processing",
+              "created", "pickup rescheduled", "out for pickup", "pickup failed", "pickup exception"}
 DELIVERED = {"delivered"}
 SEVERITY = {"OK_CANCELLED": 0, "NO_SHIPMENT": 0, "RTO_EXPECTED": 1, "CANCEL_NOW": 3, "STOP_DISPATCHED": 3, "DELIVERED_BUT_CANCELLED": 3}
 ACTION = {
@@ -108,6 +110,31 @@ def fetch_amazon_canceled(p) -> list[dict] | None:
     return list(seen.values())
 
 
+def fetch_nimbus_api(days: int = 45) -> tuple[list[dict], list[dict]] | None:
+    """Nimbus Partner API v2 (viewer key from .env, Sir 2026-11-03): no login / JWT. Each API order becomes one shipment-like record keyed by the Amazon order id
+    (order_number) in the shape cross_check expects. None = key missing / API unreachable, caller falls back to the browser path."""
+    try:
+        import nimbus_api
+        cutoff = datetime.now().astimezone() - timedelta(days=days)
+        recs, cur = [], None
+        for _ in range(80):
+            r = nimbus_api.orders(limit=100, cursor=cur)
+            if not r.get("success"):
+                return None
+            for o in r.get("data") or []:
+                sh = o.get("shipment") or {}
+                recs.append({"order_id": o.get("order_number") or o.get("channel_order_id"), "ship_status": str(o.get("order_status") or "").replace("_", " "),
+                             "awb_number": sh.get("awb") or None, "created": o.get("order_date"), "pickup_time": None, "delivered_time": None})
+            cur = ((r.get("meta") or {}).get("pagination") or {}).get("next_cursor")
+            last = (r.get("data") or [{}])[-1].get("order_date") or ""
+            if not cur or (last and datetime.fromisoformat(last.replace("Z", "+00:00")) < cutoff):
+                break
+            time.sleep(1.1)                                              # 60 requests / minute per key
+        return recs, []
+    except Exception as e:
+        print("NIMBUS_API_UNAVAILABLE:", repr(e)[:120]); return None
+
+
 def run_live() -> int:
     from playwright.sync_api import sync_playwright
     from mahika.playwright.session import CHROMIUM_PROFILE_DIR
@@ -123,6 +150,16 @@ def run_live() -> int:
                 print("PROFILE_BUSY"); return 3
             raise
         p = ctx.pages[0] if ctx.pages else ctx.new_page()
+        if "--login-first" in sys.argv:                          # Sir 2026-11-01: the Nimbus cookie dies with the browser, so Sir logs in HERE and the watchdog runs in the same window
+            lp = ctx.new_page(); lp.goto(nimbus_track.SIGNIN, wait_until="domcontentloaded", timeout=60000)
+            print("WAITING_FOR_NIMBUS_LOGIN: log in by hand in the opened window (up to 15 min). Nothing is typed by this script.")
+            for _ in range(180):
+                lp.wait_for_timeout(5000)
+                if re.search(r"/(dash|shipping|orders)", lp.url) and not nimbus_track._on_signin(lp):   # signed in = a real app page, not the sign-in / landing page
+                    break
+            print("LOGIN_WAIT_END url:", lp.url[:90], "| signin:", nimbus_track._on_signin(lp))
+            lp.goto(nimbus_track.APP + "/", wait_until="domcontentloaded", timeout=60000); lp.wait_for_timeout(6000)
+            print("NIMBUS_PAGE:", lp.url[:80]); lp.close()
         p.goto(AMZ_ORDERS, wait_until="domcontentloaded", timeout=60000); p.wait_for_timeout(8000)
         if "/ap/signin" in p.url or p.locator("#ap_email, #auth-mfa-otpcode").count():
             print("LOGIN_REQUIRED (Seller Central)"); ctx.close(); return 2
@@ -130,9 +167,15 @@ def run_live() -> int:
         if canceled is None:
             print("LOGIN_REQUIRED (Seller Central orders API)"); ctx.close(); return 2
         print(f"Amazon: {len(canceled)} Canceled orders in the last 30 days")
-        req = nimbus_track.capture_shipments_request(p)
-        orders = []
-        if req is not None:
+        api = fetch_nimbus_api()
+        if api is not None:
+            shipments, orders = api
+            print("NIMBUS_SOURCE: Partner API (no login needed)")
+            req = True
+        else:
+            req = nimbus_track.capture_shipments_request(p)
+            orders = []
+        if api is None and req is not None:
             oreq = nimbus_track.capture_orders_request(p)               # orders that have no AWB yet (status new / booked / cancelled)
             if oreq is not None:
                 orders = nimbus_track.replay_orders(p, oreq, now - timedelta(days=45), now)
@@ -141,7 +184,10 @@ def run_live() -> int:
             (OUT / "cancel_watchdog_amazon_canceled.json").write_text(json.dumps(canceled, ensure_ascii=False), encoding="utf-8")
             print("NIMBUS_LOGIN_REQUIRED: no cross-check possible. Sir: log in to Nimbus (ship.nimbuspost.com) in the Playwright window yourself, then re-run.")
             print(f"RESULT: watchdog incomplete | canceled={len(canceled)} | Nimbus login required"); return 5
-        shipments = nimbus_track.replay_shipments(p, req, now - timedelta(days=45), now, quiet=True)
+        if api is None:
+            shipments = nimbus_track.replay_shipments(p, req, now - timedelta(days=45), now, quiet=True)
+        try: print("JWT_REFRESH:", nimbus_track._save_jwt(ctx)) if api is None else None   # every successful run re-saves the live token (extends the saved JWT while the session is alive, never prints it)
+        except Exception as e: print("JWT_REFRESH_SKIPPED:", str(e)[:80])
         ctx.close()
     print(f"Nimbus: {len(shipments)} shipments and {len(orders)} orders (last 45 days)")
     results = cross_check(canceled, shipments, orders)

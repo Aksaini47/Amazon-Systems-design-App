@@ -21,8 +21,11 @@ sys.path.insert(0, str(ROOT / "agent" / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from playwright.sync_api import sync_playwright  # noqa: E402
 from mahika.playwright.session import CHROMIUM_PROFILE_DIR  # noqa: E402
-import nimbus_track  # noqa: E402  (public tracker: no login)
-from amazon_inbox_reply import msg_by, msg_text, thread_order  # noqa: E402  (who wrote a message / its text / the thread's order number)
+import nimbus_track  # noqa: E402  (Nimbus Partner API first, public tracker fallback)
+import amazon_api  # noqa: E402  (Seller Central internal APIs, read-only, in-page)
+
+_SAFET_CACHE: dict = {}
+from amazon_inbox_reply import msg_by, msg_text, parse_list_rows, thread_order  # noqa: E402  (who wrote a message / its text / the thread's order number)
 
 OUT = ROOT / "data" / "mahika" / "inbox"
 INBOX = "https://sellercentral.amazon.in/messaging/inbox"
@@ -86,7 +89,24 @@ def parse_order_page(t: str) -> dict:
     return {"status": st.group(1) if st else None, "purchase_date": g(r"Purchase date:\s*([^\n]+)"), "ship_by": g(r"Ship by:\s*([^\n]+)"),
             "deliver_by": g(r"Deliver by:\s*([^\n]+)"), "carrier": g(r"\nCarrier\s*\n([^\n]+)"), "tracking_id": g(r"\nTracking ID\s*\n([^\n]+)"),
             "ship_date": g(r"\nShip date\s*\n([^\n]+)"), "refunds": refunds, "title": title, "sku": g(r"SKU:\s*(\S+)"), "asin": g(r"ASIN:\s*(\S+)"),
-            "grand_total": g(r"Grand total:\s*₹\s*([\d,]+(?:\.\d+)?)"), "ship_to_name": g(r"Ship to\s*\n([^\n]+)"), "contact_buyer": g(r"Contact Buyer:\s*([^\n]+)")}
+            "grand_total": g(r"Grand total:\s*₹\s*([\d,]+(?:\.\d+)?)"), "item_subtotal": g(r"Item subtotal:\s*\n?\s*₹\s*([\d,]+(?:\.\d+)?)"), "item_tax": g(r"Tax:\s*\n?\s*₹\s*([\d,]+(?:\.\d+)?)"), "ship_to_name": g(r"Ship to\s*\n([^\n]+)"), "contact_buyer": g(r"Contact Buyer:\s*([^\n]+)")}
+
+
+_NDR_CACHE: dict = {}
+
+
+def ndr_fact(awb: str, order_no: str | None) -> dict | None:
+    """The Nimbus NDR row of this AWB (Partner API, viewer key, read-only; one list call per run). Trimmed to what the decision needs; None when Nimbus has no row or is unreachable."""
+    import nimbus_api
+    if "rows" not in _NDR_CACHE:
+        try:
+            _NDR_CACHE["rows"] = nimbus_api.ndr_list("all") or []
+        except Exception:
+            _NDR_CACHE["rows"] = []
+    row = nimbus_api.ndr_row(awb, order_no, _NDR_CACHE["rows"])
+    if not row:
+        return None
+    return {k: row.get(k) for k in ("awb", "order_number", "status", "order_status", "available_actions", "attempt_count", "remarks", "latest_buyer_response")}
 
 
 def collect_facts(p, case: dict) -> dict:
@@ -101,11 +121,18 @@ def collect_facts(p, case: dict) -> dict:
         try:
             p.goto(f"https://sellercentral.amazon.in/orders-v3/order/{order_no}", wait_until="domcontentloaded", timeout=60000); p.wait_for_timeout(9000)
             op = parse_order_page(p.evaluate("() => document.body.innerText")); facts["order_page"] = op
+            try:                                                            # Sir 2026-11-16: every Amazon API we know becomes a fact (order record, refund status, SAFE-T claim); never blocks the run
+                if "claims" not in _SAFET_CACHE:
+                    _SAFET_CACHE["claims"] = amazon_api.safet_claims(p)
+                facts["amazon_api"] = amazon_api.order_facts(p, order_no, claims=_SAFET_CACHE["claims"])
+            except Exception as e:
+                facts["amazon_api"] = {"error": str(e)[:120]}
             names.update(x for x in (op.get("ship_to_name"), op.get("contact_buyer")) if x)
             if op.get("tracking_id"):
                 try:
-                    r = nimbus_track.parse(op["tracking_id"], nimbus_track.fetch(op["tracking_id"]), order_no)
-                    facts["tracking"] = {k: r.get(k) for k in ("awb", "state", "courier", "order_id", "latest", "delivered_at", "delivery_verified", "days_since_last_scan", "notes")}
+                    r = nimbus_track.track_facts(op["tracking_id"], order_no)
+                    facts["tracking"] = {k: r.get(k) for k in ("awb", "state", "courier", "order_id", "latest", "first_ofd_at", "delivered_at", "delivery_verified", "days_since_last_scan", "notes")}
+                    facts["ndr"] = ndr_fact(op["tracking_id"], order_no)         # R-23: Nimbus lists this AWB as an open NDR (or not); None = no row
                 except Exception as e:
                     facts["tracking"] = {"state": "ERROR", "error": str(e)[:120]}
         except Exception as e:
@@ -182,16 +209,15 @@ def main() -> int:
         m = re.search(r"Cases resolved\s+(\d+)", text); result["summary"]["resolved"] = int(m.group(1)) if m else None
         a, b = text.find("Filters ("), text.find("\n1\n", text.find("Filters ("))
         listing = [ln.strip() for ln in text[a:b].splitlines()[1:] if ln.strip()] if a >= 0 and b > a else []
-        rows = []
-        for k in range(0, len(listing) - 3, 4):
-            rows.append({"name": listing[k], "list_date": listing[k + 1], "subject": listing[k + 2], "sla": listing[k + 3]})
+        rows = parse_list_rows(listing)
         seen_names = {}
         for r in rows:
-            n = seen_names.get(r["name"], 0); seen_names[r["name"]] = n + 1
+            r["click_text"] = r["name"] or r["subject"]            # a nameless row (Amazon shows no buyer name on some forwards) is clicked by its subject
+            n = seen_names.get(r["click_text"], 0); seen_names[r["click_text"]] = n + 1
             try:
-                p.get_by_text(r["name"], exact=True).nth(n).click(timeout=8000); p.wait_for_timeout(4000)
+                p.get_by_text(r["click_text"], exact=True).nth(n).click(timeout=8000); p.wait_for_timeout(4000)
                 pane = p.evaluate("() => document.body.innerText")
-                j = pane.find(r["name"] + "\nIndia")
+                j = pane.find(r["name"] + "\nIndia") if r["name"] else pane.find("\nIndia\n|", max(pane.rfind("Filters ("), 0))
                 pane = pane[j:] if j >= 0 else pane
                 r["messages"] = parse_messages(pane); r["order_panel"] = parse_order_panel(pane); r["language"] = parse_language(pane)
                 sides = p.evaluate("() => [...document.querySelectorAll('.case-message-view-messages .message-component')].map(e => e.classList.contains('sent-message-component') ? 'sent' : 'received')")
@@ -204,6 +230,9 @@ def main() -> int:
                 r["amazon_templates"] = p.evaluate("() => [...document.querySelectorAll('kat-button')].map(e => e.getAttribute('label')).filter(l => l && /template/i.test(l))")
             except Exception as e:
                 r["error"] = str(e)[:200]
+            if not r["name"]:                                      # display name for a nameless row: keeps cards, holds and logs readable
+                o = thread_order(r.get("messages") or [])
+                r["name"] = f"NoName-{o[-7:]}" if o else "NoName"
             result["cases"].append(r)
         for c in result["cases"]:                      # facts for the reply agent (order page + Nimbus tracker)
             try:
@@ -237,6 +266,10 @@ def main() -> int:
     result["summary"]["new_cases"] = sum(1 for c in result["cases"] if c["new"])
     result["summary"]["over_sla"] = sum(1 for c in result["cases"] if "over sla" in (c.get("sla") or "").lower())
     result["summary"]["cases_listed"] = len(result["cases"])
+    gap = (result["summary"].get("response_needed") or 0) - len(result["cases"])
+    result["summary"]["list_gap"] = max(gap, 0)                    # >0 = Amazon counts cases the parser could not read: SLA risk, Sir checks Response Needed by eye
+    if gap > 0:
+        print(f"LIST_GAP {gap}: header counts {result['summary'].get('response_needed')} cases but only {len(result['cases'])} were read")
     (OUT / "latest.json").write_text(json.dumps(result, ensure_ascii=False, indent=1), encoding="utf-8")
     (OUT / f"{now:%Y-%m-%d_%H%M}.json").write_text(json.dumps(result, ensure_ascii=False, indent=1), encoding="utf-8")
     state_f.write_text(json.dumps({"seen": sorted(seen | {c["key"] for c in result["cases"]}), "updated": result["checked_at"]}), encoding="utf-8")

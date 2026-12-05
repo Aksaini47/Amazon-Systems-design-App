@@ -1,0 +1,5 @@
+{
+ "Shipment": ["Proof of Delivery", "Re-attempt", "Self Collect / Branch Address", "Forward Stuck in Transit", "Forward Delivery Dispute", "RTO Stuck in Transit", "RTO Delivery Dispute", "Hold Shipment", "RTO Instruction", "Change Payment Type", "Reverse Pickup Delivery Query", "Reverse Pickup Delivery Issue", "Status Mismatch", "Other"],
+ "Pickup": [],
+ "Technical": []
+}

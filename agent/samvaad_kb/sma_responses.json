@@ -1,0 +1,17 @@
+{
+ "_note": "Amazon Seller Messaging Assistant (SMA) automated responses. Text = Sir's own decided policy (T9/T10/T13/T17/T18), English ASCII, no URL/phone/email/promise. Edit here, then: python agent/scripts/sma_responses.py create --topic <name> (visible, Sir approves). Max 10 ASINs per response, ASINs come from Amazon's Top-contacted list.",
+ "responses": [
+  {"name": "SAMVAAD QA compatible", "topic": "Q&A / Product Details",
+   "text": "Dear Customer,\nThis is a compatible replacement display, as described in the listing title and bullet points. It is not an OEM or original part.\n- Please check your exact phone brand and model against the listing before ordering.\n- If you are not sure, send us your phone brand and model in this chat and we will confirm availability.\nRegards,\nBadeja Enterprises"},
+  {"name": "SAMVAAD Warranty", "topic": "Warranty",
+   "text": "Dear Customer,\nOur policy covers a defect found on arrival and reported within 7 days of delivery.\n- Warranty is not applicable once the screen is pasted or fitted, or the warranty film / sticker is removed.\n- Please test the display on your phone before final fitting.\nRegards,\nBadeja Enterprises"},
+  {"name": "SAMVAAD Return policy", "topic": "Return Policy",
+   "text": "Dear Customer,\nA replacement request is accepted only for a defect on arrival, reported within 7 days of delivery.\n- Share clear photos of all sides, the packaging label, and an unboxing video of the problem in this chat.\n- Then raise a replacement request from Your Orders in your Amazon account.\n- Change-of-mind returns are not accepted.\nRegards,\nBadeja Enterprises"},
+  {"name": "SAMVAAD Pricing", "topic": "Pricing",
+   "text": "Dear Customer,\nThe price and payment options are as shown on the product listing. We are unable to change them through messages.\nRegards,\nBadeja Enterprises"},
+  {"name": "SAMVAAD Shipping", "topic": "Shipping",
+   "text": "Dear Customer,\nYour order is shipped through our courier partner. The tracking ID and the estimated delivery date are shown in Your Orders in your Amazon account.\n- If the shipment looks delayed, send us your order number in this chat and we will check the courier status.\nRegards,\nBadeja Enterprises"},
+  {"name": "SAMVAAD Installation", "topic": "Installation and Troubleshooting",
+   "text": "Dear Customer,\nWe recommend fitting the display through a qualified technician.\n- Test the display on your phone before pasting or final fitting, because warranty is not applicable after fitting.\n- If the display shows a problem on arrival, share photos and a video in this chat within 7 days of delivery.\nRegards,\nBadeja Enterprises"}
+ ]
+}
