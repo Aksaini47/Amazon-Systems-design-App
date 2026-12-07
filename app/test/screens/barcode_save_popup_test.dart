@@ -289,4 +289,68 @@ void main() {
       }
     });
   });
+
+  // Sir, 2026-12-07: "auto save after scan in RT not working" - every RT label
+  // that day carried only the AWB, and the gate still demanded an Order ID.
+  group('auto-save rule (labelAutoSaveBlocker)', () {
+    String? rule({
+      bool settingOn = true,
+      bool rt = true,
+      bool orderIdValid = false,
+      bool awbIsId = false,
+      bool awbEmpty = true,
+      bool awbNeedsReview = false,
+      bool awbOk = true,
+      bool conflict = false,
+      bool duplicate = false,
+      bool graceOver = false,
+    }) =>
+        labelAutoSaveBlocker(
+          settingOn: settingOn,
+          rt: rt,
+          orderIdValid: orderIdValid,
+          awbIsId: awbIsId,
+          awbEmpty: awbEmpty,
+          awbNeedsReview: awbNeedsReview,
+          awbOk: awbOk,
+          conflict: conflict,
+          duplicate: duplicate,
+          graceOver: graceOver,
+        );
+
+    test('RT, AWB only: waits for the Order ID, then saves', () {
+      expect(rule(awbIsId: true, awbEmpty: false), 'waiting_second_id');
+      expect(rule(awbIsId: true, awbEmpty: false, graceOver: true), isNull);
+    });
+
+    test('RT, Order ID only: waits for the AWB, then saves', () {
+      expect(rule(orderIdValid: true), 'waiting_second_id');
+      expect(rule(orderIdValid: true, graceOver: true), isNull);
+    });
+
+    test('RT, both read: saves at once', () {
+      expect(rule(orderIdValid: true, awbEmpty: false), isNull);
+    });
+
+    test('RT, AWB only still stops for a duplicate, an OCR AWB to check, or the setting off', () {
+      expect(rule(awbIsId: true, awbEmpty: false, graceOver: true, duplicate: true), 'duplicate');
+      expect(rule(awbIsId: true, awbEmpty: false, graceOver: true, awbNeedsReview: true), 'awb_needs_review');
+      expect(rule(settingOn: false, awbIsId: true, awbEmpty: false), 'setting_off');
+    });
+
+    test('RT, a short or bad AWB beside a valid Order ID never saves', () {
+      expect(rule(orderIdValid: true, awbEmpty: false, awbOk: false), 'awb_not_12_digits');
+    });
+
+    test('RT, nothing usable read: no save', () {
+      expect(rule(), 'order_id_invalid');
+      expect(rule(awbEmpty: false), 'order_id_invalid', reason: 'AWB that cannot name the order');
+    });
+
+    test('PK is unchanged: needs both, no waiting', () {
+      expect(rule(rt: false, orderIdValid: true), 'awb_missing');
+      expect(rule(rt: false, orderIdValid: true, graceOver: true), 'awb_missing');
+      expect(rule(rt: false, orderIdValid: true, awbEmpty: false), isNull);
+    });
+  });
 }

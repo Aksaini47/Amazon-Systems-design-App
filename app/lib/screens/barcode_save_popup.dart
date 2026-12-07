@@ -49,6 +49,49 @@ class BarcodeSavePopup extends StatefulWidget {
 /// digits off) of a known PK Order ID.
 enum _MismatchResolution { useSuggested, keep, retake }
 
+/// How long an RT scan that has read only ONE of the two ids (Order ID or
+/// AWB) waits for the other before auto-saving with what it has. The two
+/// barcodes sit apart on a label, so the live reader often meets one a beat
+/// before the other; most return labels carry only the AWB.
+const rtSecondIdGrace = Duration(milliseconds: 1500);
+
+/// Why the label popup must NOT auto-save right now, or null when it may.
+/// Pure so the rule is unit-tested on its own.
+///
+/// PK auto-saves only once BOTH the Order ID and the AWB are read. RT
+/// (Sir, 2026-12-07): one id is enough to save (see RtSaveRule), so a scan
+/// that read only one of them waits [rtSecondIdGrace] for the other
+/// ('waiting_second_id') and then saves with what it has ([graceOver]).
+/// Before this, an AWB-only return label never auto-saved: the gate still
+/// demanded a valid Order ID, silently, so nothing even reached the log.
+@visibleForTesting
+String? labelAutoSaveBlocker({
+  required bool settingOn,
+  required bool rt,
+  required bool orderIdValid,
+  required bool awbIsId,
+  required bool awbEmpty,
+  required bool awbNeedsReview,
+  required bool awbOk,
+  required bool conflict,
+  required bool duplicate,
+  bool graceOver = false,
+}) {
+  if (!settingOn) return 'setting_off';
+  final oneIdOnly = rt && ((orderIdValid && awbEmpty) || (!orderIdValid && awbIsId));
+  if (!oneIdOnly) {
+    if (!orderIdValid) return 'order_id_invalid';
+    if (awbEmpty) return 'awb_missing';
+  } else if (!graceOver) {
+    return 'waiting_second_id';
+  }
+  if (awbNeedsReview) return 'awb_needs_review';
+  if (!awbOk) return 'awb_not_12_digits';
+  if (conflict) return 'order_id_conflict';
+  if (duplicate) return 'duplicate';
+  return null;
+}
+
 class _BarcodeSavePopupState extends State<BarcodeSavePopup> {
   final _orderIdController = TextEditingController();
   final _awbController = TextEditingController();
@@ -450,6 +493,7 @@ class _BarcodeSavePopupState extends State<BarcodeSavePopup> {
   void dispose() {
     _stopAutoScanLoop();
     _scanWatchdog?.cancel();
+    _secondIdTimer?.cancel();
     VolumeButtonService().unregisterListener('barcode_popup');
     _cam?.dispose();
     _scanner?.dispose();
@@ -565,12 +609,14 @@ class _BarcodeSavePopupState extends State<BarcodeSavePopup> {
 
     if (!changed) return;
     HapticFeedback.mediumImpact();
+    // RT saves on one id after a short wait (labelAutoSaveBlocker) — say so.
+    final savesSoon = widget.mode == CaptureMode.rt && _autoLabelSave;
     setState(() {
       _statusMessage = _foundOrderId && _foundAwb
           ? '✓ Order ID + AWB read'
           : _foundOrderId
-              ? 'Order ID read — sweep across the AWB barcode'
-              : 'AWB read — sweep across the Order ID barcode';
+              ? (savesSoon ? 'Order ID read — saving; sweep the AWB barcode to add it' : 'Order ID read — sweep across the AWB barcode')
+              : (savesSoon ? 'AWB read — saving; sweep the Order ID barcode to add it' : 'AWB read — sweep across the Order ID barcode');
     });
     _maybeAutoSave('live');
   }
@@ -589,26 +635,39 @@ class _BarcodeSavePopupState extends State<BarcodeSavePopup> {
   /// scan-driven path (tap scan, auto-scan, live reader) asks this one
   /// question — the old code had three near-copies of the gate, one of which
   /// demanded barcode+OCR agreement and so almost never let a save through.
-  ///
-  /// Auto-save fires the moment BOTH the Order ID and the AWB are read and
-  /// nothing is wrong with them: valid Order ID, no duplicate, and no
-  /// positive barcode-vs-OCR disagreement.
-  String? _autoSaveBlocker() {
-    if (!_autoLabelSave) return 'setting_off';
-    if (!_isValid) return 'order_id_invalid';
-    if (_awbController.text.trim().isEmpty) return 'awb_missing';
-    if (_awbNeedsReview) return 'awb_needs_review';
-    if (!_awbOk) return 'awb_not_12_digits';
-    if (_orderIdConflictValue != null) return 'order_id_conflict';
-    if (_duplicateWarning != null) return 'duplicate';
-    return null;
-  }
+  /// The rule itself is [labelAutoSaveBlocker].
+  String? _autoSaveBlocker({bool graceOver = false}) => labelAutoSaveBlocker(
+        settingOn: _autoLabelSave,
+        rt: widget.mode == CaptureMode.rt,
+        orderIdValid: _isValid,
+        awbIsId: _awbIsId,
+        awbEmpty: _awbController.text.trim().isEmpty,
+        awbNeedsReview: _awbNeedsReview,
+        awbOk: _awbOk,
+        conflict: _orderIdConflictValue != null,
+        duplicate: _duplicateWarning != null,
+        graceOver: graceOver,
+      );
+
+  /// RT: armed when a scan has read only one of the two ids; saves with that
+  /// one if the other has not turned up within [rtSecondIdGrace].
+  Timer? _secondIdTimer;
 
   /// Saves and closes the popup if [_autoSaveBlocker] allows. [source] names
-  /// the path that asked ('scan', 'auto_scan', 'live') for the analytics log.
-  void _maybeAutoSave(String source) {
+  /// the path that asked ('scan', 'auto_scan', 'live'; '+wait' once the RT
+  /// second-id wait ran out) for the analytics log.
+  void _maybeAutoSave(String source, {bool graceOver = false}) {
     if (!mounted || _saveTriggered || !_settingsLoaded) return;
-    final blocker = _autoSaveBlocker();
+    final blocker = _autoSaveBlocker(graceOver: graceOver);
+    if (blocker == 'waiting_second_id') {
+      _secondIdTimer ??= Timer(rtSecondIdGrace, () {
+        _secondIdTimer = null;
+        _maybeAutoSave('$source+wait', graceOver: true);
+      });
+      return;
+    }
+    _secondIdTimer?.cancel();
+    _secondIdTimer = null;
     if (blocker != null) {
       // Nothing to say about an empty form; every other reason is worth a
       // row, once per change, so "auto-save didn't fire" is diagnosable from
