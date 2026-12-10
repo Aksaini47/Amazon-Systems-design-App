@@ -95,6 +95,9 @@ String? labelAutoSaveBlocker({
 class _BarcodeSavePopupState extends State<BarcodeSavePopup> {
   final _orderIdController = TextEditingController();
   final _awbController = TextEditingController();
+  // RT only: what is actually different about the shipment / product, in the
+  // user's own words — typed or voice-dictated (Gboard mic).
+  final _remarksController = TextEditingController();
   // Amazon's Order ID prefixes — every valid order id starts with one of these.
   bool _isValid = false;
   bool _prefixValid = true;
@@ -499,6 +502,7 @@ class _BarcodeSavePopupState extends State<BarcodeSavePopup> {
     _scanner?.dispose();
     _orderIdController.dispose();
     _awbController.dispose();
+    _remarksController.dispose();
     super.dispose();
   }
 
@@ -1064,10 +1068,12 @@ class _BarcodeSavePopupState extends State<BarcodeSavePopup> {
     ));
     await _releaseHardware();
     if (!mounted) return;
+    final remarks = _remarksText;
     Navigator.pop(context, {
       'orderId': orderId,
       'awb': awb.isEmpty ? null : awb,
       if (awbNamesOrder) 'idSource': 'awb',
+      if (remarks != null) 'remarks': remarks,
     });
   }
 
@@ -1145,6 +1151,13 @@ class _BarcodeSavePopupState extends State<BarcodeSavePopup> {
     } catch (e) {
       debugPrint('Camera release failed: $e');
     }
+  }
+
+  /// The remarks as typed (RT only), whitespace squeezed, or null when blank.
+  String? get _remarksText {
+    if (widget.mode != CaptureMode.rt) return null;
+    final t = _remarksController.text.replaceAll(RegExp(r'\s+'), ' ').trim();
+    return t.isEmpty ? null : t;
   }
 
   Future<void> _onCancel() async {
@@ -1294,13 +1307,21 @@ class _BarcodeSavePopupState extends State<BarcodeSavePopup> {
                           : _badWebsiteDate
                               ? 'Website order ID needs a real date: RF-YYMMDD-NNNN'
                               : null,
-                  // English keyboard (letters for RF- ids); OrderIdInputFormatter
-                  // keeps each shape strict.
-                  keyboardType: TextInputType.visiblePassword,
+                  // Full Gboard (suggestion strip + voice mic), English letters;
+                  // OrderIdInputFormatter keeps each shape strict however the
+                  // text arrives (typed, dictated, pasted).
+                  enableSuggestions: true,
                   inputFormatters: [OrderIdInputFormatter()],
                 ),
                 const SizedBox(height: 8),
                 _buildAwbField(),
+                // Remarks sit right under the AWB / Order ID fields (Sir,
+                // 2026-12-10): reason + sub-reason are not always enough to
+                // say how the shipment really differs.
+                if (widget.mode == CaptureMode.rt) ...[
+                  const SizedBox(height: 8),
+                  _buildRemarksField(),
+                ],
               ]),
             ),
 
@@ -1588,7 +1609,7 @@ class _BarcodeSavePopupState extends State<BarcodeSavePopup> {
         hint: '1Z999AA10123456784',
         detected: _foundAwb,
         helperText: review,
-        keyboardType: TextInputType.visiblePassword,
+        enableSuggestions: true,
         inputFormatters: [AwbInputFormatter()],
       );
     }
@@ -1612,8 +1633,28 @@ class _BarcodeSavePopupState extends State<BarcodeSavePopup> {
       isValid: typed.isNotEmpty && _awbOk,
       errorText: error,
       helperText: error == null ? review : null,
-      keyboardType: TextInputType.visiblePassword,
+      enableSuggestions: true,
       inputFormatters: [AwbInputFormatter()],
+    );
+  }
+
+  /// Free-text remarks (RT): what is actually different in the shipment or
+  /// product. Normal sentence-case Gboard with the voice mic; two lines tall,
+  /// optional, never blocks SAVE.
+  Widget _buildRemarksField() {
+    return _buildField(
+      fieldKey: const ValueKey('remarks_field'),
+      label: 'Remarks (optional) — what is actually different?',
+      controller: _remarksController,
+      hint: 'e.g. screen is a different model, back panel cracked, box was empty',
+      keyboardType: TextInputType.multiline,
+      enableSuggestions: true,
+      capitalization: TextCapitalization.sentences,
+      monospace: false,
+      maxLines: 3,
+      minLines: 2,
+      maxLength: 300,
+      textInputAction: TextInputAction.newline,
     );
   }
 
@@ -1655,6 +1696,14 @@ class _BarcodeSavePopupState extends State<BarcodeSavePopup> {
     TextInputType keyboardType = TextInputType.text,
     Widget? labelAction,
     String? helperText,
+    Key? fieldKey,
+    bool enableSuggestions = false,
+    TextCapitalization capitalization = TextCapitalization.characters,
+    bool monospace = true,
+    int maxLines = 1,
+    int? minLines,
+    int? maxLength,
+    TextInputAction textInputAction = TextInputAction.done,
   }) {
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       Row(children: [
@@ -1669,12 +1718,23 @@ class _BarcodeSavePopupState extends State<BarcodeSavePopup> {
       ]),
       const SizedBox(height: 4),
       TextField(
+        key: fieldKey,
         controller: controller,
-        style: const TextStyle(color: RfColors.textPrimary, fontFamily: 'monospace', fontSize: 14, letterSpacing: 0.5),
+        style: TextStyle(
+          color: RfColors.textPrimary,
+          fontFamily: monospace ? 'monospace' : null,
+          fontSize: 14,
+          letterSpacing: monospace ? 0.5 : 0,
+        ),
         inputFormatters: inputFormatters,
+        maxLines: maxLines,
+        minLines: minLines,
+        maxLength: maxLength,
+        maxLengthEnforcement: MaxLengthEnforcement.enforced,
         decoration: InputDecoration(
+          counterText: '',
           hintText: hint,
-          hintStyle: TextStyle(color: Colors.white.withValues(alpha: 0.15), fontFamily: 'monospace', fontSize: 14),
+          hintStyle: TextStyle(color: Colors.white.withValues(alpha: 0.15), fontFamily: monospace ? 'monospace' : null, fontSize: monospace ? 14 : 13),
           filled: true,
           fillColor: RfColors.card,
           isDense: true,
@@ -1696,10 +1756,12 @@ class _BarcodeSavePopupState extends State<BarcodeSavePopup> {
           suffixIconConstraints: const BoxConstraints(minWidth: 28, minHeight: 28),
         ),
         keyboardType: keyboardType,
-        textCapitalization: TextCapitalization.characters,
-        enableSuggestions: false,
-        autocorrect: false,
-        textInputAction: TextInputAction.done,
+        textCapitalization: capitalization,
+        // Order ID / AWB: suggestion strip + voice mic on, autocorrect off
+        // (it would "fix" a tracking number into a word).
+        enableSuggestions: enableSuggestions,
+        autocorrect: capitalization == TextCapitalization.sentences,
+        textInputAction: textInputAction,
       ),
     ]);
   }

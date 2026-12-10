@@ -653,14 +653,14 @@ class LocalStorageService {
   /// video file is preserved here even if the user cancels the save flow.
   /// Returns the draft file path. Later, _saveSession() calls
   /// [promoteDraftVideo] to move it to the proper order folder.
-  Future<String> saveDraftVideo(XFile videoFile, CaptureMode mode) async {
+  Future<String> saveDraftVideo(XFile videoFile, CaptureMode mode, {SellerAccount? account}) async {
     final draftsDir = await getDraftsFolder();
     final ts = DateTime.now();
     String two(int v) => v.toString().padLeft(2, '0');
     final stamp = '${ts.year}-${two(ts.month)}-${two(ts.day)}_'
                   '${two(ts.hour)}-${two(ts.minute)}-${two(ts.second)}';
     final suffix = (ts.millisecondsSinceEpoch & 0xFFFFFF).toRadixString(16);
-    final fileName = '${mode.name.toUpperCase()}_DRAFT_${stamp}_$suffix.mp4';
+    final fileName = '${mode.name.toUpperCase()}_DRAFT_${stamp}_$suffix${_accountTag(account)}.mp4';
     final destPath = '${draftsDir.path}/$fileName';
 
     await videoFile.saveTo(destPath);
@@ -683,17 +683,21 @@ class LocalStorageService {
     return destPath;
   }
 
+  /// `-BD` / `-MF` before the extension of a draft file: which seller account
+  /// the draft belongs to (see [SellerAccount.fromDraftFileName]).
+  static String _accountTag(SellerAccount? account) => account == null ? '' : '-${account.fileTag}';
+
   /// Save a photo to drafts/ folder. Used for photos captured BEFORE the
   /// order ID is known (e.g. PK mode front/back shots before video starts).
   /// Returns the draft photo path. Promoted later via [promoteDraftPhoto].
-  Future<String> saveDraftPhoto(File sourceFile, CaptureMode mode, PhotoSide side) async {
+  Future<String> saveDraftPhoto(File sourceFile, CaptureMode mode, PhotoSide side, {SellerAccount? account}) async {
     final draftsDir = await getDraftsFolder();
     final ts = DateTime.now();
     String two(int v) => v.toString().padLeft(2, '0');
     final stamp = '${ts.year}-${two(ts.month)}-${two(ts.day)}_'
                   '${two(ts.hour)}-${two(ts.minute)}-${two(ts.second)}';
     final suffix = (ts.millisecondsSinceEpoch & 0xFFFFFF).toRadixString(16);
-    final fileName = '${mode.name.toUpperCase()}_DRAFT_${side.name}_${stamp}_$suffix.jpg';
+    final fileName = '${mode.name.toUpperCase()}_DRAFT_${side.name}_${stamp}_$suffix${_accountTag(account)}.jpg';
     final destPath = '${draftsDir.path}/$fileName';
 
     await sourceFile.copy(destPath);
@@ -899,7 +903,10 @@ class LocalStorageService {
         awb: session.awb,
         qc: session.verdict?.name,
         qcSub: session.verdict?.logSubReasons(session.subReasons),
-        extra: {'folder': folder.path},
+        extra: {
+          'folder': folder.path,
+          if (session.account != null) 'account': session.account!.name,
+        },
       );
     } catch (e) {
       debugPrint('Failed to write meta.json: $e');
@@ -1018,6 +1025,8 @@ class LocalStorageService {
       orderId: bareOrderId,
       awb: meta?['awb'] as String?,
       mode: mode,
+      account: SellerAccount.fromJson(meta?['account']),
+      remarks: meta?['remarks'] as String?,
       sessionStartedAt: sessionStartedAt,
       videoStartedAt: videoStartedAt,
       videoStoppedAt: videoStoppedAt,
@@ -1097,6 +1106,8 @@ class LocalStorageService {
     QCVerdict? verdict,
     List<QCSubReason>? subReasons,
     DateTime? newSessionStartedAt,
+    String? remarks,
+    SellerAccount? account,
   }) async {
     final trimmed = newBareOrderId.trim();
     if (trimmed.isEmpty) {
@@ -1180,6 +1191,9 @@ class LocalStorageService {
           ? newVerdict.keepValidSubReasons(subReasons ?? session.subReasons)
           : null,
       sessionStartedAt: newSessionStartedAt,
+      // null leaves the stored remarks alone; '' clears them.
+      remarks: remarks ?? session.remarks,
+      account: account,
     );
     await writeMetaJson(updated);
 
@@ -1212,6 +1226,18 @@ class LocalStorageService {
     merged['order_id'] = session.orderId ?? existing['order_id'];
     merged['awb'] = session.awb ?? existing['awb'];
     merged['mode'] = mode;
+    // "account" section (Sir, 2026-12-10): which seller account this order is
+    // for. Kept when the session carries none (older orders, edits).
+    if (session.account != null) merged['account'] = session.account!.toJson();
+    // Remarks: the free-text note on what actually differs. Blank clears it.
+    final remarks = session.remarks?.trim();
+    if (remarks != null) {
+      if (remarks.isEmpty) {
+        merged.remove('remarks');
+      } else {
+        merged['remarks'] = remarks;
+      }
+    }
     merged['session_started_at'] = session.sessionStartedAt.toIso8601String();
     merged['app_version'] = CaptureSession.appVersion;
     merged['storage_key'] = FileNamingService.orderFolderName(

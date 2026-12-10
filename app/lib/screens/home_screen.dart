@@ -19,6 +19,9 @@ import '../utils/volume_button_service.dart';
 
 const _kHasSeenTourKey = 'has_seen_tour_v1';
 
+/// The account used last — the volume-button shortcuts open this one.
+const _kLastAccountKey = 'last_seller_account';
+
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
 
@@ -30,10 +33,12 @@ class _HomeScreenState extends State<HomeScreen> {
   PackageInfo? _appInfo;
   int? _currentPatch;
   bool _shorebirdAvailable = false;
+  SellerAccount _lastAccount = SellerAccount.badeja;
 
   @override
   void initState() {
     super.initState();
+    _loadLastAccount();
     _loadAppInfo();
     _recoverOrphanVideos();
     _maybeShowChangelog();
@@ -42,9 +47,17 @@ class _HomeScreenState extends State<HomeScreen> {
       if (!mounted) return;
       final route = ModalRoute.of(context);
       if (route == null || !route.isCurrent) return;
-      if (event == 1) _goToLiveCapture(context, CaptureMode.pk);
-      if (event == 2) _goToLiveCapture(context, CaptureMode.rt);
+      if (event == 1) _goToLiveCapture(context, CaptureMode.pk, _lastAccount);
+      if (event == 2) _goToLiveCapture(context, CaptureMode.rt, _lastAccount);
     });
+  }
+
+  Future<void> _loadLastAccount() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final saved = SellerAccount.fromName(prefs.getString(_kLastAccountKey));
+      if (saved != null && mounted) setState(() => _lastAccount = saved);
+    } catch (_) {/* default stays */}
   }
 
   Future<void> _loadAppInfo() async {
@@ -228,22 +241,32 @@ class _HomeScreenState extends State<HomeScreen> {
               'Record first, then scan Order ID at the end.',
               style: TextStyle(color: RfColors.textSecondary, fontSize: 14),
             ),
-            const SizedBox(height: 32),
-            _ActionCard(
-              icon: Icons.inventory_2_outlined,
-              title: 'PK Mode',
-              subtitle: 'Record dispatch — front/back photos + video',
-              color: RfColors.pkAccent,
-              onTap: () => _goToLiveCapture(context, CaptureMode.pk),
-            ),
-            const SizedBox(height: 16),
-            _ActionCard(
-              icon: Icons.open_in_new_rounded,
-              title: 'RT Mode',
-              subtitle: 'Record return — label/front/back photos + video',
-              color: RfColors.rtAccent,
-              onTap: () => _goToLiveCapture(context, CaptureMode.rt),
-            ),
+            const SizedBox(height: 24),
+            // One block per seller account, each with its own Pack (PK) and
+            // Unpack (RT) button — every shipment saved is tagged with the
+            // account it was started from (Sir, 2026-12-10).
+            for (final account in SellerAccount.values) ...[
+              _AccountHeader(account: account, isLast: account == _lastAccount),
+              const SizedBox(height: 10),
+              _ActionCard(
+                key: ValueKey('home_${account.name}_pk'),
+                icon: Icons.inventory_2_outlined,
+                title: 'PK Mode · Pack',
+                subtitle: 'Record dispatch — front/back photos + video',
+                color: RfColors.pkAccent,
+                onTap: () => _goToLiveCapture(context, CaptureMode.pk, account),
+              ),
+              const SizedBox(height: 10),
+              _ActionCard(
+                key: ValueKey('home_${account.name}_rt'),
+                icon: Icons.open_in_new_rounded,
+                title: 'RT Mode · Unpack',
+                subtitle: 'Record return — label/front/back photos + video',
+                color: RfColors.rtAccent,
+                onTap: () => _goToLiveCapture(context, CaptureMode.rt, account),
+              ),
+              const SizedBox(height: 24),
+            ],
           ],
         ),
       ),
@@ -288,7 +311,11 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  Future<void> _goToLiveCapture(BuildContext context, CaptureMode mode) async {
+  Future<void> _goToLiveCapture(
+    BuildContext context,
+    CaptureMode mode,
+    SellerAccount account,
+  ) async {
     final cameraOk = await PermissionService.isCameraGranted();
     if (!cameraOk) {
       final results = await PermissionService.requestCameraPermissions();
@@ -311,9 +338,47 @@ class _HomeScreenState extends State<HomeScreen> {
 
     await Future<void>.delayed(const Duration(milliseconds: 300));
     if (!context.mounted) return;
+    setState(() => _lastAccount = account);
+    unawaited(SharedPreferences.getInstance()
+        .then((p) => p.setString(_kLastAccountKey, account.name))
+        .catchError((Object _) => false));
     unawaited(Navigator.push(context, MaterialPageRoute<bool>(
-      builder: (_) => LiveCaptureScreen(mode: mode),
+      builder: (_) => LiveCaptureScreen(mode: mode, account: account),
     )));
+  }
+}
+
+/// Account name above its two buttons. [isLast] marks the account the volume
+/// keys open.
+class _AccountHeader extends StatelessWidget {
+  final SellerAccount account;
+  final bool isLast;
+
+  const _AccountHeader({required this.account, required this.isLast});
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      children: [
+        const Icon(Icons.storefront_outlined, color: RfColors.textSecondary, size: 18),
+        const SizedBox(width: 8),
+        Expanded(
+          child: Text(
+            account.label,
+            style: const TextStyle(
+              color: RfColors.textPrimary,
+              fontSize: 16,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+        ),
+        if (isLast)
+          const Text(
+            'volume keys',
+            style: TextStyle(color: RfColors.textSecondary, fontSize: 10.5),
+          ),
+      ],
+    );
   }
 }
 
@@ -325,6 +390,7 @@ class _ActionCard extends StatelessWidget {
   final VoidCallback onTap;
 
   const _ActionCard({
+    super.key,
     required this.icon,
     required this.title,
     required this.subtitle,

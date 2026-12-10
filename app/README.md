@@ -7,6 +7,13 @@ on the phone (backend sync was removed in 2.0.0 patch 8).
 
 ## Flow
 
+- **Accounts**: the home screen has four buttons — **Badeja Enterprises** and
+  **MobiFix Traders**, each with its own PK (Pack) and RT (Unpack). The account
+  is saved with every shipment: an `account` section (`name` + `code`) in
+  `meta.json`, `account=` on every activity-log line, and a `-BD` / `-MF` tag
+  on draft file names so a draft finished later from the Gallery keeps it
+  (drafts from before this have none — set it in Edit order). Edit order also
+  changes an order's account. The volume keys open the account used last.
 - **PK** — scan the order label (barcode/OCR) → record packing video →
   front/back photos → saved to `{orderId}-PK/`.
 - **RT** — record unpacking → QC verdict (OK / DAMAGED / DIFFERENT /
@@ -15,6 +22,12 @@ on the phone (backend sync was removed in 2.0.0 patch 8).
   the product is already in hand when the video stops) → scan the return label
   (**either** an Order ID — Amazon `407-1234567-1234567` or the website's `RF-YYMMDD-NNNN`, e.g. `RF-261104-0004`, typed with the RF- shortcut — **or** a tracking ID (AWB) is enough to save; the order folder is named after the Order ID, or after the AWB when only that was read. A typed AWB needs 12+ digits or the exact format of India Post / DTDC / Shadowfax / Ekart / Xpressbees; a half-typed Order ID still blocks until fixed or cleared. Settings > Returns > Save needs = "Order ID" brings back the old rule) →
   saved to `{orderId}-RT/` with `claim_trigger` in `meta.json`.
+  A **Remarks** box (optional, RT) sits right under the AWB / Order ID fields on
+  the label screen for what is actually different in the shipment or product
+  when the reason and sub-reason are not enough; it is saved as `remarks` in
+  `meta.json` and editable in Edit order. Order ID, AWB and Remarks all open the
+  full Gboard (suggestion strip + voice mic); the Order ID / AWB formatters
+  still keep each shape strict however the text arrives.
   Sub-reasons (Amazon's SAFE-T wording) exist only inside DAMAGED (heavily
   damaged / minor damage / mildly used / heavily used) and DIFFERENT
   (different item / counterfeit); DAMAGED + DIFFERENT, OK and EMPTY BOX ask
@@ -29,7 +42,7 @@ on the phone (backend sync was removed in 2.0.0 patch 8).
   scanner, auto scan + delay and auto save; PK also has "Start video after
   photos", RT has "Save needs". A mode never set keeps what it used before
   (the old single values are read as fallbacks), Restore defaults clears all.
-- Label screen (PK + RT): opens on the scanner chosen in Settings > Packing (PK) / Returns (RT) > Label scanner (each Barcode unless changed); BARCODE is the live reader (a short strip frame, one barcode at a time); a floating BARCODE | TEXT switcher moves to OCR (3:4 frame) for torn/faded labels. The reader analyses every frame for Code128 / Code39 / QR only; "Camera not starting" + Retry appears only when the camera itself fails (no barcode in view just changes the hint), and Retry rebuilds the scanner from scratch. OCR AWBs are repaired by position (0/O, 1/I, 5/S ...) against the courier format, and a lettered or repaired OCR read waits for a SAVE tap instead of auto-saving. Both fields use the English keyboard, capitals only.
+- Label screen (PK + RT): opens on the scanner chosen in Settings > Packing (PK) / Returns (RT) > Label scanner (each Barcode unless changed); BARCODE is the live reader (a short strip frame, one barcode at a time); a floating BARCODE | TEXT switcher moves to OCR (3:4 frame) for torn/faded labels. The reader analyses every frame for Code128 / Code39 / QR only; "Camera not starting" + Retry appears only when the camera itself fails (no barcode in view just changes the hint), and Retry rebuilds the scanner from scratch. OCR AWBs are repaired by position (0/O, 1/I, 5/S ...) against the courier format, and a lettered or repaired OCR read waits for a SAVE tap instead of auto-saving. Order ID and AWB use the English Gboard (suggestions + voice on, autocorrect off), capitals only.
 - Activity log (Settings): opens on **Orders** — one card per order under each
   day, in plain words (result chip Saved / Draft / Problem, QC reason, AWB,
   video length); tap a card for the whole story, with the raw log lines

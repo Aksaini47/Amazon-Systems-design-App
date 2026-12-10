@@ -43,7 +43,10 @@ enum CapturePhase {
 class LiveCaptureScreen extends StatefulWidget {
   final CaptureMode mode;
 
-  const LiveCaptureScreen({super.key, required this.mode});
+  /// The seller account this recording is for (picked on the home screen).
+  final SellerAccount account;
+
+  const LiveCaptureScreen({super.key, required this.mode, required this.account});
 
   @override
   State<LiveCaptureScreen> createState() => _LiveCaptureScreenState();
@@ -539,7 +542,8 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> with TickerProvid
       awb: _session.awb,
       qc: verdict?.name,
       qcSub: verdict?.logSubReasons(_session.subReasons),
-      extra: extra,
+      // Every line says which account it was for (Sir, 2026-12-10).
+      extra: {'account': widget.account.name, ...?extra},
     );
   }
 
@@ -1199,7 +1203,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> with TickerProvid
       StackTrace? saveStack;
       if (!tempMissing) {
         try {
-          draftPath = await _localStorage.saveDraftVideo(xfile, widget.mode);
+          draftPath = await _localStorage.saveDraftVideo(xfile, widget.mode, account: widget.account);
         } catch (e, st) {
           saveError = e;
           saveStack = st;
@@ -1412,7 +1416,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> with TickerProvid
     // before video starts (PK front/back) must survive cancellation, crashes,
     // and OS temp-dir cleanup. Watermark is applied later in
     // LocalStorageService.savePhoto() once the order ID is known.
-    final draftPath = await _localStorage.saveDraftPhoto(source, widget.mode, _nextPhotoSide);
+    final draftPath = await _localStorage.saveDraftPhoto(source, widget.mode, _nextPhotoSide, account: widget.account);
     final draft = File(draftPath);
 
     // Apply aspect-ratio center crop if user picked non-default ratio
@@ -1584,6 +1588,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> with TickerProvid
 
     _session.orderId = result['orderId'];
     _session.awb = result['awb'];
+    _session.remarks = result['remarks'];
     unawaited(_saveSession());
   }
 
@@ -1661,6 +1666,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> with TickerProvid
 
     _session.orderId = result['orderId'];
     _session.awb = result['awb'];
+    _session.remarks = result['remarks'];
     unawaited(_saveSession());
   }
 
@@ -1912,6 +1918,8 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> with TickerProvid
         serialPhotoPath: finalPaths[PhotoSide.serial],
         verdict: _session.verdict,
         subReasons: _session.subReasons,
+        account: widget.account,
+        remarks: _session.remarks,
       );
 
       await _localStorage.writeMetaJson(session);
@@ -3289,6 +3297,7 @@ class _FrameCornerPainter extends CustomPainter {
 class _LiveSession {
   String? orderId;
   String? awb;
+  String? remarks;
   QCVerdict? verdict;
   List<QCSubReason> subReasons = const [];
   String? videoPath;

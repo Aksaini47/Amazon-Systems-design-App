@@ -186,6 +186,111 @@ void main() {
       expect(result!['idSource'], 'awb');
     });
 
+    testWidgets('a remarks box sits right under the AWB field, RT only', (tester) async {
+      await open(tester, CaptureMode.rt);
+      final remarks = find.byKey(const ValueKey('remarks_field'));
+      expect(remarks, findsOneWidget);
+      final awbBottom = tester.getBottomLeft(awbField()).dy;
+      final remarksTop = tester.getTopLeft(remarks).dy;
+      expect(remarksTop, greaterThan(awbBottom), reason: 'below the AWB field');
+      expect(remarksTop - awbBottom, lessThan(80), reason: 'right under it, nothing between');
+      expect(find.text('Remarks (optional) — what is actually different?'), findsOneWidget);
+    });
+
+    testWidgets('the remarks box does not exist in PK', (tester) async {
+      await open(tester, CaptureMode.pk);
+      expect(find.byKey(const ValueKey('remarks_field')), findsNothing);
+    });
+
+    testWidgets('remarks are optional and never block SAVE', (tester) async {
+      await open(tester, CaptureMode.rt);
+      await type(tester, orderField(), orderId);
+      expect(saveEnabled(tester), isTrue);
+      await type(tester, find.byKey(const ValueKey('remarks_field')), 'box was empty');
+      expect(saveEnabled(tester), isTrue);
+    });
+
+    testWidgets('all three fields open the full Gboard (suggestions + voice), not the restricted one',
+        (tester) async {
+      await open(tester, CaptureMode.rt);
+      for (final f in [orderField(), awbField(), find.byKey(const ValueKey('remarks_field'))]) {
+        final tf = tester.widget<TextField>(f);
+        expect(tf.keyboardType, isNot(TextInputType.visiblePassword));
+        expect(tf.enableSuggestions, isTrue, reason: 'suggestions off = no mic strip');
+      }
+      expect(tester.widget<TextField>(find.byKey(const ValueKey('remarks_field'))).keyboardType,
+          TextInputType.multiline);
+      // A tracking number must not be "corrected" into a word.
+      expect(tester.widget<TextField>(orderField()).autocorrect, isFalse);
+      expect(tester.widget<TextField>(awbField()).autocorrect, isFalse);
+    });
+
+    testWidgets('PK fields also get the full keyboard', (tester) async {
+      await open(tester, CaptureMode.pk);
+      for (final f in [orderField(), awbField()]) {
+        final tf = tester.widget<TextField>(f);
+        expect(tf.keyboardType, isNot(TextInputType.visiblePassword));
+        expect(tf.enableSuggestions, isTrue);
+      }
+    });
+
+    testWidgets('SAVE hands the remarks back with the order (whitespace squeezed)', (tester) async {
+      tester.view.physicalSize = const Size(1080, 2340);
+      tester.view.devicePixelRatio = 3;
+      addTearDown(tester.view.reset);
+      Map<String, String?>? result;
+      await tester.pumpWidget(MaterialApp(
+        theme: buildRfTheme(),
+        home: Builder(
+          builder: (context) => TextButton(
+            onPressed: () async => result = await Navigator.of(context).push<Map<String, String?>>(
+              MaterialPageRoute(builder: (_) => const BarcodeSavePopup(mode: CaptureMode.rt, startInBarcodeMode: false)),
+            ),
+            child: const Text('open'),
+          ),
+        ),
+      ));
+      await tester.tap(find.text('open'));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pump(const Duration(seconds: 1));
+      await type(tester, orderField(), orderId);
+      await type(tester, find.byKey(const ValueKey('remarks_field')), '  screen is  a different\nmodel  ');
+      await tester.tap(find.widgetWithText(RfButton, 'SAVE'));
+      await tester.pump(const Duration(milliseconds: 600));
+      await tester.pump(const Duration(milliseconds: 600));
+      expect(result, isNotNull);
+      expect(result!['remarks'], 'screen is a different model');
+    });
+
+    testWidgets('no remarks typed: the result has no remarks key', (tester) async {
+      tester.view.physicalSize = const Size(1080, 2340);
+      tester.view.devicePixelRatio = 3;
+      addTearDown(tester.view.reset);
+      Map<String, String?>? result;
+      await tester.pumpWidget(MaterialApp(
+        theme: buildRfTheme(),
+        home: Builder(
+          builder: (context) => TextButton(
+            onPressed: () async => result = await Navigator.of(context).push<Map<String, String?>>(
+              MaterialPageRoute(builder: (_) => const BarcodeSavePopup(mode: CaptureMode.rt, startInBarcodeMode: false)),
+            ),
+            child: const Text('open'),
+          ),
+        ),
+      ));
+      await tester.tap(find.text('open'));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pump(const Duration(seconds: 1));
+      await type(tester, orderField(), orderId);
+      await tester.tap(find.widgetWithText(RfButton, 'SAVE'));
+      await tester.pump(const Duration(milliseconds: 600));
+      await tester.pump(const Duration(milliseconds: 600));
+      expect(result, isNotNull);
+      expect(result!.containsKey('remarks'), isFalse);
+    });
+
     testWidgets('the setting "Order ID" brings the old rule back: an AWB alone does not save', (tester) async {
       SharedPreferences.setMockInitialValues({'rt_save_rule': 'orderIdRequired'});
       await open(tester, CaptureMode.rt);
