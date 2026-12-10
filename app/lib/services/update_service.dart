@@ -37,7 +37,7 @@ class UpdateService {
   /// changelog already display?"; everything before the colon is the
   /// associated release version.
   static const String latestChangelog =
-      '2.1.0+14:32 - Returns: the label screen now saves by itself after a scan even when only the AWB (or only the Order ID) is read - it waits a moment for the other one first.';
+      '2.1.0+14:33 - Home now has 4 buttons: Badeja Enterprises and MobiFix Traders, each with Pack and Unpack - the account is saved with every shipment. Returns: new optional Remarks box under AWB / Order ID. Order ID, AWB and Remarks open the full Gboard with voice typing.';
 
   static const _kLastSeenPatchKey = 'shorebird_last_seen_patch_v1';
   static const _kLastSeenBuildKey = 'shorebird_last_seen_build_v1';
