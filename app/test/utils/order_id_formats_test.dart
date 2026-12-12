@@ -1,4 +1,3 @@
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:repairfully_camera/services/awb_classifier.dart';
 import 'package:repairfully_camera/utils/order_id_input_formatter.dart';
@@ -53,24 +52,19 @@ void main() {
     });
   });
 
-  group('OrderIdInputFormatter', () {
-    final f = OrderIdInputFormatter();
-    String type(String text, {String old = ''}) => f
-        .formatEditUpdate(
-          TextEditingValue(text: old),
-          TextEditingValue(text: text, selection: TextSelection.collapsed(offset: text.length)),
-        )
-        .text;
+  group('OrderIdFormat.canonical', () {
+    String type(String text) => OrderIdFormat.canonical(text);
 
-    test('Amazon typing is unchanged: digits only, hyphens after 3 and 10, 17 max', () {
+    test('Amazon: digits only, hyphens after 3 and 10, 17 max', () {
       expect(type('407'), '407');
       expect(type('4071'), '407-1');
       expect(type('40712345671'), '407-1234567-1');
       expect(type('407123456712345678999'), '407-1234567-1234567');
       expect(type('40a7-1'), '407-1');
+      expect(type('407 1234 567 1234567'), '407-1234567-1234567', reason: 'spoken digits come with spaces');
     });
 
-    test('website typing: RF- prefix, hyphen after the 6th digit, 10 digits max', () {
+    test('website: RF- prefix, hyphen after the 6th digit, 10 digits max', () {
       expect(type('R'), 'RF-');
       expect(type('rf'), 'RF-');
       expect(type('RF-2'), 'RF-2');
@@ -81,10 +75,9 @@ void main() {
       expect(type('RF-26-11-04-0004'), 'RF-261104-0004', reason: 'a pasted, oddly punctuated id');
     });
 
-    test('the auto-inserted RF- can be deleted again', () {
-      expect(type('RF', old: 'RF-'), '', reason: 'backspace over the hyphen');
-      expect(type('RF-', old: 'RF-2'), 'RF-', reason: 'deleting the last digit keeps the prefix');
-      expect(type('RF-261104', old: 'RF-261104-'), 'RF-261104');
+    test('a blank field stays blank', () {
+      expect(type(''), '');
+      expect(type('   '), '');
     });
   });
 

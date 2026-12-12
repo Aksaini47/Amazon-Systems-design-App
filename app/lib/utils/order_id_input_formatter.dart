@@ -1,77 +1,58 @@
-import 'package:flutter/services.dart';
-
-/// Keystroke formatter for the Order ID field. Two shapes, picked by the first
-/// character, so they can never clash:
+/// Canonical shapes of the Order ID and AWB fields.
 ///
-///  * Amazon `407-1234567-1234567` - digits only, hyphens inserted after the
-///    3rd and 10th digit, capped at 17 digits.
+/// These are NOT keystroke formatters on purpose. Android restarts the keyboard
+/// whenever the app changes the text the keyboard just sent (the hyphens, the
+/// capitals, the dropped spaces), and a restart switches Gboard's voice typing
+/// off - so after 3-4 spoken digits the mic stopped (Sir, 2026-12-12). The
+/// fields now keep exactly what the keyboard typed; every reader asks for the
+/// canonical form here, and the field text itself is tidied once the person
+/// has left the field, saved, or finished the Order ID.
+library;
+
+/// Order ID: two shapes, picked by the first character, so they never clash.
+///
+///  * Amazon `407-1234567-1234567` - digits only, hyphens after the 3rd and
+///    10th digit, 17 digits at most.
 ///  * Website `RF-261104-0004` (RF + YYMMDD + 4-digit serial; Sir, 2026-11-04)
-///    - starts with R or F (case-insensitive, upper-cased), hyphens inserted
-///    after `RF` and after the 6th digit, capped at 6 + 4 digits.
-///
-/// Programmatic `.text =` assignment (scan/OCR autofill) bypasses formatters -
-/// they only see user keystrokes, so already-correct scanned values pass
-/// through untouched.
-class OrderIdInputFormatter extends TextInputFormatter {
-  @override
-  TextEditingValue formatEditUpdate(TextEditingValue oldValue, TextEditingValue newValue) {
-    final upper = newValue.text.trim().toUpperCase();
-    if (upper.startsWith('R') || upper.startsWith('F')) {
-      return _website(oldValue, newValue, upper);
-    }
-    return _amazon(newValue);
+///    - starts with R or F (any case), `RF-` prefix, a hyphen after the 6th
+///    digit, 10 digits at most.
+abstract final class OrderIdFormat {
+  static String canonical(String raw) {
+    final upper = raw.trim().toUpperCase();
+    if (upper.startsWith('R') || upper.startsWith('F')) return _website(upper);
+    return _amazon(upper);
   }
 
-  static TextEditingValue _website(TextEditingValue oldValue, TextEditingValue newValue, String upper) {
-    final digits = upper.replaceAll(RegExp(r'[^0-9]'), '');
+  static String _website(String upper) {
+    final digits = _digitsOf(upper);
     final capped = digits.length > 10 ? digits.substring(0, 10) : digits;
-    String text;
-    if (capped.isEmpty) {
-      // "RF-" stays while typing; one more backspace (down to "RF") clears it,
-      // otherwise the auto-inserted prefix could never be deleted.
-      final deleting = newValue.text.length < oldValue.text.length;
-      text = (upper.length < 3 && deleting) ? '' : 'RF-';
-    } else if (capped.length <= 6) {
-      text = 'RF-$capped';
-    } else {
-      text = 'RF-${capped.substring(0, 6)}-${capped.substring(6)}';
-    }
-    return TextEditingValue(text: text, selection: TextSelection.collapsed(offset: text.length));
+    if (capped.isEmpty) return 'RF-';
+    if (capped.length <= 6) return 'RF-$capped';
+    return 'RF-${capped.substring(0, 6)}-${capped.substring(6)}';
   }
 
-  static TextEditingValue _amazon(TextEditingValue newValue) {
-    final digits = newValue.text.replaceAll(RegExp(r'[^0-9]'), '');
+  static String _amazon(String text) {
+    final digits = _digitsOf(text);
     final capped = digits.length > 17 ? digits.substring(0, 17) : digits;
     final buf = StringBuffer();
     for (var i = 0; i < capped.length; i++) {
       buf.write(capped[i]);
       if ((i == 2 || i == 9) && i != capped.length - 1) buf.write('-');
     }
-    final formatted = buf.toString();
-
-    final digitsBeforeCursor = newValue.text
-        .substring(0, newValue.selection.end.clamp(0, newValue.text.length))
-        .replaceAll(RegExp(r'[^0-9]'), '')
-        .length;
-    var cursor = 0, seen = 0;
-    while (cursor < formatted.length && seen < digitsBeforeCursor) {
-      if (formatted[cursor] != '-') seen++;
-      cursor++;
-    }
-    return TextEditingValue(text: formatted, selection: TextSelection.collapsed(offset: cursor));
+    return buf.toString();
   }
+
+  static String _digitsOf(String s) => s.replaceAll(RegExp(r'[^0-9]'), '');
 }
 
-/// Keystroke formatter for the AWB / tracking field: CAPITALS, letters and
-/// digits only (spaces, hyphens and anything else dropped), 30 characters at
-/// most. Courier AWBs never contain other characters, and typed letters are
-/// safe here - unlike OCR, the person typing reads the label themselves.
-class AwbInputFormatter extends TextInputFormatter {
-  @override
-  TextEditingValue formatEditUpdate(TextEditingValue oldValue, TextEditingValue newValue) {
-    final clean = newValue.text.toUpperCase().replaceAll(RegExp(r'[^A-Z0-9]'), '');
-    final text = clean.length > 30 ? clean.substring(0, 30) : clean;
-    if (text == newValue.text) return newValue;
-    return TextEditingValue(text: text, selection: TextSelection.collapsed(offset: text.length));
+/// AWB / tracking: CAPITALS, letters and digits only (spaces, hyphens and
+/// anything else dropped), 30 characters at most. Courier AWBs never contain
+/// other characters, and typed letters are safe here - unlike OCR, the person
+/// typing reads the label themselves. Spoken digits arrive with spaces
+/// ("1234 5678 9012") and lower case; this is where they are cleaned.
+abstract final class AwbFormat {
+  static String canonical(String raw) {
+    final clean = raw.toUpperCase().replaceAll(RegExp(r'[^A-Z0-9]'), '');
+    return clean.length > 30 ? clean.substring(0, 30) : clean;
   }
 }

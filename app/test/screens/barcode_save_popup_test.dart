@@ -40,6 +40,13 @@ void main() {
     await tester.pump();
   }
 
+  /// Moves focus out of whichever field is being typed in.
+  Future<void> leaveField(WidgetTester tester) async {
+    FocusManager.instance.primaryFocus?.unfocus();
+    await tester.pump();
+    await tester.pump();
+  }
+
   group('RT', () {
     testWidgets('a blank tracking ID can be saved - an Order ID is all it takes', (tester) async {
       await open(tester, CaptureMode.rt);
@@ -95,10 +102,84 @@ void main() {
       expect(find.text('Invalid Order ID prefix'), findsOneWidget);
     });
 
-    testWidgets('the AWB field keeps letters + digits in CAPITALS and drops the rest', (tester) async {
+    testWidgets('the AWB field keeps letters + digits in CAPITALS and drops the rest - once you leave it', (tester) async {
       await open(tester, CaptureMode.rt);
       await type(tester, awbField(), 'ek-123 456 789in');
+      await leaveField(tester);
       expect(tester.widget<TextField>(awbField()).controller!.text, 'EK123456789IN');
+    });
+
+    // Voice typing (Sir, 2026-12-12): Android restarts the keyboard when the app
+    // changes text the keyboard just sent, and that switches Gboard's mic off. So
+    // while a field is in use its text is left exactly as typed / dictated.
+    testWidgets('dictation-safe: the AWB is not rewritten while it is being typed', (tester) async {
+      await open(tester, CaptureMode.rt);
+      await type(tester, awbField(), 'ek 1234 5678');
+      expect(tester.widget<TextField>(awbField()).controller!.text, 'ek 1234 5678',
+          reason: 'spaces and lower case stay until the field is left');
+    });
+
+    testWidgets('dictation-safe: no hyphens are inserted into an unfinished Order ID', (tester) async {
+      await open(tester, CaptureMode.rt);
+      await type(tester, orderField(), '4071');
+      expect(tester.widget<TextField>(orderField()).controller!.text, '4071');
+      await type(tester, orderField(), '407 1234 567');
+      expect(tester.widget<TextField>(orderField()).controller!.text, '407 1234 567');
+    });
+
+    testWidgets('leaving the Order ID field tidies it', (tester) async {
+      await open(tester, CaptureMode.rt);
+      await type(tester, orderField(), '407 1234 567');
+      await leaveField(tester);
+      expect(tester.widget<TextField>(orderField()).controller!.text, '407-1234567');
+    });
+
+    testWidgets('a finished Order ID gets its hyphens by itself', (tester) async {
+      await open(tester, CaptureMode.rt);
+      await type(tester, orderField(), '407 1234567 1234567');
+      await tester.pump();
+      expect(tester.widget<TextField>(orderField()).controller!.text, '407-1234567-1234567');
+    });
+
+    testWidgets('spoken AWB digits (spaces, lower case) already count: SAVE is on without leaving the field',
+        (tester) async {
+      await open(tester, CaptureMode.rt);
+      await type(tester, orderField(), orderId);
+      await type(tester, awbField(), '1234 5678 9012');
+      expect(saveEnabled(tester), isTrue);
+      await type(tester, awbField(), 'ek 123456789 in');
+      expect(saveEnabled(tester), isTrue);
+      expect(find.textContaining('Not a known format'), findsNothing);
+    });
+
+    testWidgets('SAVE hands back the tidy Order ID and AWB, whatever the fields showed', (tester) async {
+      tester.view.physicalSize = const Size(1080, 2340);
+      tester.view.devicePixelRatio = 3;
+      addTearDown(tester.view.reset);
+      Map<String, String?>? result;
+      await tester.pumpWidget(MaterialApp(
+        theme: buildRfTheme(),
+        home: Builder(
+          builder: (context) => TextButton(
+            onPressed: () async => result = await Navigator.of(context).push<Map<String, String?>>(
+              MaterialPageRoute(builder: (_) => const BarcodeSavePopup(mode: CaptureMode.rt, startInBarcodeMode: false)),
+            ),
+            child: const Text('open'),
+          ),
+        ),
+      ));
+      await tester.tap(find.text('open'));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pump(const Duration(seconds: 1));
+      await type(tester, orderField(), '407 1234567 1234567');
+      await type(tester, awbField(), 'ek 123456789 in');
+      await tester.tap(find.widgetWithText(RfButton, 'SAVE'));
+      await tester.pump(const Duration(milliseconds: 600));
+      await tester.pump(const Duration(milliseconds: 600));
+      expect(result, isNotNull);
+      expect(result!['orderId'], '407-1234567-1234567');
+      expect(result!['awb'], 'EK123456789IN');
     });
 
     testWidgets('the 5 lettered courier formats save, an unknown lettered code does not', (tester) async {

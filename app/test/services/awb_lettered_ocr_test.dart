@@ -1,4 +1,3 @@
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:repairfully_camera/models/capture_session.dart';
 import 'package:repairfully_camera/services/awb_classifier.dart';
@@ -86,19 +85,14 @@ void main() {
     });
   });
 
-  group('AwbInputFormatter', () {
-    final f = AwbInputFormatter();
-    String type(String text) => f
-        .formatEditUpdate(
-          TextEditingValue.empty,
-          TextEditingValue(text: text, selection: TextSelection.collapsed(offset: text.length)),
-        )
-        .text;
+  group('AwbFormat.canonical', () {
+    String type(String text) => AwbFormat.canonical(text);
 
     test('capitals, letters and digits only, 30 max', () {
       expect(type('ek 123-456 789in'), 'EK123456789IN');
       expect(type('sf/12.34'), 'SF1234');
       expect(type('1' * 40), '1' * 30);
+      expect(type('1234 5678 9012'), '123456789012', reason: 'spoken digits come with spaces');
     });
   });
 }

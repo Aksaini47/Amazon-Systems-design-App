@@ -98,6 +98,43 @@ class _BarcodeSavePopupState extends State<BarcodeSavePopup> {
   // RT only: what is actually different about the shipment / product, in the
   // user's own words — typed or voice-dictated (Gboard mic).
   final _remarksController = TextEditingController();
+  // Leaving a field tidies it (hyphens, capitals, spaces) - never while it is
+  // being typed or dictated, see order_id_input_formatter.dart.
+  final _orderIdFocus = FocusNode();
+  final _awbFocus = FocusNode();
+  bool _tidyScheduled = false;
+
+  /// The Order ID in its canonical shape, whatever the field currently shows.
+  String get _orderIdText => OrderIdFormat.canonical(_orderIdController.text);
+
+  /// The AWB in its canonical shape (CAPITALS, letters + digits only).
+  String get _awbText => AwbFormat.canonical(_awbController.text);
+
+  /// Writes the canonical text into a field that shows something else.
+  void _tidyField(TextEditingController c, String canonical) {
+    if (c.text == canonical) return;
+    c.value = TextEditingValue(
+      text: canonical,
+      selection: TextSelection.collapsed(offset: canonical.length),
+    );
+  }
+
+  void _tidyFields() {
+    _tidyField(_orderIdController, _orderIdText);
+    _tidyField(_awbController, _awbText);
+  }
+
+  /// Once an Order ID is complete the field is tidied (hyphens appear) - on
+  /// the next frame, outside the keyboard's own update.
+  void _scheduleTidy() {
+    if (_tidyScheduled) return;
+    _tidyScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _tidyScheduled = false;
+      if (!mounted) return;
+      if (isOrderIdShape(_orderIdText)) _tidyField(_orderIdController, _orderIdText);
+    });
+  }
   // Amazon's Order ID prefixes — every valid order id starts with one of these.
   bool _isValid = false;
   bool _prefixValid = true;
@@ -115,8 +152,8 @@ class _BarcodeSavePopupState extends State<BarcodeSavePopup> {
   /// A half-typed or wrong Order ID still blocks - it has to be fixed or
   /// cleared, so a typo is never saved away silently.
   bool get _awbIsId {
-    if (!_rtEither || _orderIdController.text.trim().isNotEmpty) return false;
-    final awb = _awbController.text.trim();
+    if (!_rtEither || _orderIdText.isNotEmpty) return false;
+    final awb = _awbText;
     return awb.isNotEmpty && isValidReturnAwb(awb);
   }
 
@@ -301,6 +338,12 @@ class _BarcodeSavePopupState extends State<BarcodeSavePopup> {
     _scanOpenedAt = DateTime.now();
     _orderIdController.addListener(_onTextChanged);
     _awbController.addListener(_onTextChanged);
+    _orderIdFocus.addListener(() {
+      if (!_orderIdFocus.hasFocus) _tidyField(_orderIdController, _orderIdText);
+    });
+    _awbFocus.addListener(() {
+      if (!_awbFocus.hasFocus) _tidyField(_awbController, _awbText);
+    });
     _scanner = _newScanner();
     // Barcode reader is the DEFAULT in both PK and RT again (Sir, 2026-11-06):
     // Nimbus now prints a proper Order ID barcode, and a barcode read is exact
@@ -428,8 +471,8 @@ class _BarcodeSavePopupState extends State<BarcodeSavePopup> {
   /// users who used the scanner).
   void _onTextChanged() {
     _validateInput();
-    final orderId = _orderIdController.text.trim();
-    final awb = _awbController.text.trim();
+    final orderId = _orderIdText;
+    final awb = _awbText;
     // The RT AWB error text counts the digits typed so far, so every AWB
     // change has to repaint — not only the ones that flip _awbOk.
     if (awb != _lastAwbText) {
@@ -451,6 +494,9 @@ class _BarcodeSavePopupState extends State<BarcodeSavePopup> {
         });
       }
     }
+    // A finished Order ID shows its hyphens; an unfinished one is left alone
+    // so the keyboard (voice typing included) is never interrupted.
+    if (isOrderIdShape(orderId) && _orderIdController.text != orderId) _scheduleTidy();
     String? warn;
     if (isOrderIdShape(orderId)) {
       final storageKey = FileNamingService.orderFolderName(orderId, widget.mode);
@@ -503,6 +549,8 @@ class _BarcodeSavePopupState extends State<BarcodeSavePopup> {
     _orderIdController.dispose();
     _awbController.dispose();
     _remarksController.dispose();
+    _orderIdFocus.dispose();
+    _awbFocus.dispose();
     super.dispose();
   }
 
@@ -585,7 +633,7 @@ class _BarcodeSavePopupState extends State<BarcodeSavePopup> {
     // digit-guessing, no letter→digit fixups, no "any 17 digits on the page"
     // fallback: those are what put a tracking number into this field in the
     // first place.
-    if (!isOrderIdShape(_orderIdController.text.trim())) {
+    if (!isOrderIdShape(_orderIdText)) {
       for (final v in values) {
         final id = scannedOrderId(v);
         if (id != null) {
@@ -601,7 +649,7 @@ class _BarcodeSavePopupState extends State<BarcodeSavePopup> {
     // AWB rides along on the same detections — free, since the label's AWB is
     // a barcode too. pickAwbFromBarcodes already skips Order-ID-shaped values,
     // so the two can never take each other's slot.
-    if (_awbController.text.trim().isEmpty) {
+    if (_awbText.isEmpty) {
       final pick = CarrierPatterns.pickAwbFromBarcodes(values, accept: _awbAccept, prefer: _awbPrefer);
       if (pick != null) {
         _fillAwb(pick.value, needsReview: false);
@@ -645,7 +693,7 @@ class _BarcodeSavePopupState extends State<BarcodeSavePopup> {
         rt: widget.mode == CaptureMode.rt,
         orderIdValid: _isValid,
         awbIsId: _awbIsId,
-        awbEmpty: _awbController.text.trim().isEmpty,
+        awbEmpty: _awbText.isEmpty,
         awbNeedsReview: _awbNeedsReview,
         awbOk: _awbOk,
         conflict: _orderIdConflictValue != null,
@@ -680,7 +728,7 @@ class _BarcodeSavePopupState extends State<BarcodeSavePopup> {
         unawaited(ActivityLogService.log(
           event: 'auto_save_blocked',
           mode: widget.mode,
-          orderId: _orderIdController.text.trim(),
+          orderId: _orderIdText,
           extra: {'reason': blocker, 'source': source},
         ));
       }
@@ -870,7 +918,7 @@ class _BarcodeSavePopupState extends State<BarcodeSavePopup> {
         prefer: _awbPrefer,
       );
       if (awbPick != null) {
-        if (_awbController.text.trim().isEmpty) {
+        if (_awbText.isEmpty) {
           _fillAwb(awbPick.value, needsReview: false);
         }
         awbFound = true;
@@ -886,7 +934,7 @@ class _BarcodeSavePopupState extends State<BarcodeSavePopup> {
           prefer: _awbPrefer,
         );
         if (textPick != null) {
-          if (_awbController.text.trim().isEmpty) {
+          if (_awbText.isEmpty) {
             // Letters or repaired look-alikes from OCR are exactly what goes
             // wrong — Sir checks those before the save.
             _fillAwb(
@@ -909,7 +957,7 @@ class _BarcodeSavePopupState extends State<BarcodeSavePopup> {
       // (Lock-feedback is fired by _onTextChanged() once both fields are
       //  valid — we let that path own the gating to keep manual-typing and
       //  scan-fill paths consistent.)
-      final orderIdOk = isOrderIdShape(_orderIdController.text.trim());
+      final orderIdOk = isOrderIdShape(_orderIdText);
       if (_orderIdConflictValue != null) {
         msg = 'Order ID mismatch — barcode and label text disagree, check the label';
       } else if (_awbNeedsReview) {
@@ -956,13 +1004,13 @@ class _BarcodeSavePopupState extends State<BarcodeSavePopup> {
   /// silently confirm, or overwrite, what is there).
   void _applyOrderIdReads({String? barcodeId, String? ocrId}) {
     var filledNow = false;
-    if (!isOrderIdShape(_orderIdController.text.trim())) {
+    if (!isOrderIdShape(_orderIdText)) {
       final chosen = barcodeId ?? ocrId;
       if (chosen == null) return;
       _orderIdController.text = chosen;
       filledNow = true;
     }
-    final value = _orderIdController.text.trim();
+    final value = _orderIdText;
     final canJudge = barcodeId != null &&
         ocrId != null &&
         (barcodeId == value || ocrId == value);
@@ -978,12 +1026,12 @@ class _BarcodeSavePopupState extends State<BarcodeSavePopup> {
   }
 
   void _validateInput() {
-    final text = _orderIdController.text.trim();
+    final text = _orderIdText;
     final formatOk = isOrderIdShape(text);
     // The website id (RF-YYMMDD-NNNN) has no Amazon prefix to gate on.
     final prefixOk = !formatOk || isWebsiteOrderId(text) || validOrderIdPrefixes.contains(text.substring(0, 3));
     final valid = formatOk && prefixOk;
-    final awbOk = awbAllowsSave(widget.mode, _awbController.text);
+    final awbOk = awbAllowsSave(widget.mode, _awbText);
     if (valid != _isValid || prefixOk != _prefixValid || awbOk != _awbOk) {
       setState(() {
         _isValid = valid;
@@ -1027,8 +1075,8 @@ class _BarcodeSavePopupState extends State<BarcodeSavePopup> {
   /// triggered. [autoSource] is set only for auto-saves, for the log.
   Future<void> _onSave({String? autoSource}) async {
     if (!_canSave) return;
-    var orderId = _orderIdController.text.trim();
-    final awb = _awbController.text.trim();
+    var orderId = _orderIdText;
+    final awb = _awbText;
     // RT without a valid Order ID: the AWB names the order (folder, files).
     final awbNamesOrder = !_isValid && _awbIsId;
     if (awbNamesOrder) orderId = awb;
@@ -1068,6 +1116,7 @@ class _BarcodeSavePopupState extends State<BarcodeSavePopup> {
     ));
     await _releaseHardware();
     if (!mounted) return;
+    _tidyFields();
     final remarks = _remarksText;
     Navigator.pop(context, {
       'orderId': orderId,
@@ -1302,16 +1351,16 @@ class _BarcodeSavePopupState extends State<BarcodeSavePopup> {
                   isValid: _isValid,
                   errorText: _orderIdConflictValue != null
                       ? 'Mismatch — the label also reads $_orderIdConflictValue, check it before saving'
-                      : (!_prefixValid && _orderIdController.text.trim().isNotEmpty)
+                      : (!_prefixValid && _orderIdText.isNotEmpty)
                           ? 'Invalid Order ID prefix'
                           : _badWebsiteDate
                               ? 'Website order ID needs a real date: RF-YYMMDD-NNNN'
                               : null,
-                  // Full Gboard (suggestion strip + voice mic), English letters;
-                  // OrderIdInputFormatter keeps each shape strict however the
-                  // text arrives (typed, dictated, pasted).
+                  // Full Gboard (suggestion strip + voice mic). The text is kept
+                  // exactly as typed or dictated while the field is in use;
+                  // OrderIdFormat gives every reader the strict shape.
+                  focusNode: _orderIdFocus,
                   enableSuggestions: true,
-                  inputFormatters: [OrderIdInputFormatter()],
                 ),
                 const SizedBox(height: 8),
                 _buildAwbField(),
@@ -1598,7 +1647,7 @@ class _BarcodeSavePopupState extends State<BarcodeSavePopup> {
   /// courier format (India Post / DTDC / Shadowfax / Ekart / Xpressbees).
   /// PK: free, optional, with the carrier the scan recognised in the label.
   Widget _buildAwbField() {
-    final typed = _awbController.text.trim();
+    final typed = _awbText;
     final review = _awbNeedsReview ? 'Read from the label TEXT — check it, then tap SAVE' : null;
     if (widget.mode != CaptureMode.rt) {
       return _buildField(
@@ -1609,8 +1658,8 @@ class _BarcodeSavePopupState extends State<BarcodeSavePopup> {
         hint: '1Z999AA10123456784',
         detected: _foundAwb,
         helperText: review,
+        focusNode: _awbFocus,
         enableSuggestions: true,
-        inputFormatters: [AwbInputFormatter()],
       );
     }
     String? error;
@@ -1633,8 +1682,8 @@ class _BarcodeSavePopupState extends State<BarcodeSavePopup> {
       isValid: typed.isNotEmpty && _awbOk,
       errorText: error,
       helperText: error == null ? review : null,
+      focusNode: _awbFocus,
       enableSuggestions: true,
-      inputFormatters: [AwbInputFormatter()],
     );
   }
 
@@ -1660,7 +1709,7 @@ class _BarcodeSavePopupState extends State<BarcodeSavePopup> {
 
   /// A full-length RF- id whose date part is not a real calendar date.
   bool get _badWebsiteDate {
-    final t = _orderIdController.text.trim();
+    final t = _orderIdText;
     return t.startsWith('RF-') && t.length == 14 && !isWebsiteOrderId(t);
   }
 
@@ -1692,7 +1741,7 @@ class _BarcodeSavePopupState extends State<BarcodeSavePopup> {
     bool detected = false,
     bool isValid = false,
     String? errorText,
-    List<TextInputFormatter>? inputFormatters,
+    FocusNode? focusNode,
     TextInputType keyboardType = TextInputType.text,
     Widget? labelAction,
     String? helperText,
@@ -1720,13 +1769,13 @@ class _BarcodeSavePopupState extends State<BarcodeSavePopup> {
       TextField(
         key: fieldKey,
         controller: controller,
+        focusNode: focusNode,
         style: TextStyle(
           color: RfColors.textPrimary,
           fontFamily: monospace ? 'monospace' : null,
           fontSize: 14,
           letterSpacing: monospace ? 0.5 : 0,
         ),
-        inputFormatters: inputFormatters,
         maxLines: maxLines,
         minLines: minLines,
         maxLength: maxLength,

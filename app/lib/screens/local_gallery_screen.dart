@@ -1276,6 +1276,20 @@ class _OrderDetailScreenState extends State<_OrderDetailScreen> {
     final orderCtrl = TextEditingController(text: bareId);
     final originalAwb = (meta?['awb'] as String? ?? '').trim();
     final awbCtrl = TextEditingController(text: originalAwb);
+    // The AWB is kept exactly as typed or dictated while the field is in use
+    // (changing it under the keyboard switches Gboard's voice typing off) and
+    // tidied - CAPITALS, letters + digits - when the field is left.
+    final awbFocus = FocusNode();
+    awbFocus.addListener(() {
+      if (awbFocus.hasFocus) return;
+      final canonical = AwbFormat.canonical(awbCtrl.text);
+      if (awbCtrl.text != canonical) {
+        awbCtrl.value = TextEditingValue(
+          text: canonical,
+          selection: TextSelection.collapsed(offset: canonical.length),
+        );
+      }
+    });
     final originalRemarks = (meta?['remarks'] as String? ?? '').trim();
     final remarksCtrl = TextEditingController(text: originalRemarks);
     final originalAccount = SellerAccount.fromJson(meta?['account']);
@@ -1306,8 +1320,8 @@ class _OrderDetailScreenState extends State<_OrderDetailScreen> {
               // its Order ID / verdict / time corrected; only a CHANGED value
               // has to meet the rule.
               final rtAwbBlocked = mode == CaptureMode.rt &&
-                  awbCtrl.text.trim() != originalAwb &&
-                  !awbAllowsSave(mode, awbCtrl.text);
+                  AwbFormat.canonical(awbCtrl.text) != originalAwb &&
+                  !awbAllowsSave(mode, AwbFormat.canonical(awbCtrl.text));
               // Sub-reasons exist only under DAMAGED and DIFFERENT. Moving an
               // order to one of them needs a pick (the old sub-reason belongs
               // to another main reason); an untouched legacy order without
@@ -1345,6 +1359,7 @@ class _OrderDetailScreenState extends State<_OrderDetailScreen> {
                   const SizedBox(height: 12),
                   TextField(
                     controller: awbCtrl,
+                    focusNode: awbFocus,
                     style: const TextStyle(color: RfColors.textPrimary, fontFamily: 'monospace'),
                     // Same as the label screen: English keyboard, capitals,
                     // letters and digits only — RT now takes courier AWBs
@@ -1353,7 +1368,6 @@ class _OrderDetailScreenState extends State<_OrderDetailScreen> {
                     keyboardType: TextInputType.text,
                     textCapitalization: TextCapitalization.characters,
                     autocorrect: false,
-                    inputFormatters: [AwbInputFormatter()],
                     textInputAction: mode == CaptureMode.rt ? TextInputAction.next : TextInputAction.done,
                     onChanged: (_) => setSheetState(() => saveError = null),
                     decoration: InputDecoration(
@@ -1528,7 +1542,7 @@ class _OrderDetailScreenState extends State<_OrderDetailScreen> {
                                     final newPath = await _storage.updateOrderMetadata(
                                       folderKey: folderKey,
                                       newBareOrderId: orderCtrl.text.trim(),
-                                      awb: awbCtrl.text.trim(),
+                                      awb: AwbFormat.canonical(awbCtrl.text),
                                       verdict: mode == CaptureMode.rt ? selectedVerdict : null,
                                       subReasons: mode == CaptureMode.rt && selectedSub != null
                                           ? [selectedSub!]
@@ -1566,6 +1580,7 @@ class _OrderDetailScreenState extends State<_OrderDetailScreen> {
 
     orderCtrl.dispose();
     awbCtrl.dispose();
+    awbFocus.dispose();
     remarksCtrl.dispose();
 
     if (saved != null && mounted) {
