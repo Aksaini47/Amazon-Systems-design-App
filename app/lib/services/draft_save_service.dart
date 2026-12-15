@@ -92,7 +92,6 @@ class DraftSaveService {
     required Map<PhotoSide, String> photosBySide,
     QCVerdict? verdict,
     List<QCSubReason> subReasons = const [],
-    SellerAccount? account,
     String? remarks,
     LocalStorageService? storage,
   }) async {
@@ -145,7 +144,6 @@ class DraftSaveService {
       serialPhotoPath: finalPaths[PhotoSide.serial],
       verdict: verdict,
       subReasons: subReasons,
-      account: account,
       remarks: remarks,
     );
 
@@ -163,10 +161,7 @@ class DraftSaveService {
       awb: awb,
       qc: verdict?.name,
       qcSub: verdict?.logSubReasons(subReasons),
-      extra: {
-        'folder': orderFolder.path,
-        if (account != null) 'account': account.name,
-      },
+      extra: {'folder': orderFolder.path},
     );
 
     return session;

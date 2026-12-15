@@ -1,55 +1,6 @@
 /// Capture mode — replaces the old 'packing'/'unpacking' string.
 enum CaptureMode { pk, rt }
 
-/// The Amazon seller account a shipment belongs to (Sir, 2026-12-10). Chosen
-/// on the home screen, written to meta.json as an `account` section and onto
-/// the activity log, and tagged on the draft files so a draft finished later
-/// from the gallery still knows its account.
-enum SellerAccount {
-  badeja('Badeja Enterprises', 'Badeja', 'BD'),
-  mobifix('MobiFix Traders', 'MobiFix', 'MF');
-
-  /// Full name, as in Seller Central's account switcher.
-  final String label;
-
-  /// Short name for tight spaces (chips, buttons).
-  final String shortLabel;
-
-  /// Two letters carried in draft file names (`..._ab12cd-MF.mp4`).
-  final String fileTag;
-
-  const SellerAccount(this.label, this.shortLabel, this.fileTag);
-
-  /// By enum name or full label (meta.json / prefs); null when unknown.
-  static SellerAccount? fromName(String? name) {
-    if (name == null) return null;
-    for (final a in values) {
-      if (a.name == name || a.label == name) return a;
-    }
-    return null;
-  }
-
-  /// The account tagged on a draft file name, or null (untagged / older).
-  static SellerAccount? fromDraftFileName(String fileName) {
-    final m = RegExp(r'-(BD|MF)\.[A-Za-z0-9]+$').firstMatch(fileName);
-    if (m == null) return null;
-    for (final a in values) {
-      if (a.fileTag == m.group(1)) return a;
-    }
-    return null;
-  }
-
-  /// meta.json's `account` section.
-  Map<String, String> toJson() => {'name': label, 'code': name};
-
-  /// Reads meta.json's `account` section (or a bare name).
-  static SellerAccount? fromJson(Object? json) {
-    if (json is Map) return fromName(json['code'] as String?) ?? fromName(json['name'] as String?);
-    if (json is String) return fromName(json);
-    return null;
-  }
-}
-
 /// QC verdict — only applicable to RT mode.
 enum QCVerdict {
   /// Product matches what was sent.
@@ -189,10 +140,6 @@ class CaptureSession {
   final List<QCSubReason> subReasons;
   final String? productTitle;
 
-  /// The seller account this shipment belongs to; null on orders saved before
-  /// accounts existed.
-  final SellerAccount? account;
-
   /// Free-text note: what is actually different about the shipment or product
   /// when the reason / sub-reason alone do not say it (RT).
   final String? remarks;
@@ -214,9 +161,14 @@ class CaptureSession {
     this.verdict,
     this.subReasons = const [],
     this.productTitle,
-    this.account,
     this.remarks,
   });
+
+  /// meta.json's `account` section. The app does not know which seller account
+  /// a shipment belongs to: it writes this placeholder, and the office-PC script
+  /// that files the folders replaces it with the real account (Sir, 2026-12-15).
+  /// An `account` section that is already in a meta.json is never overwritten.
+  static const accountPlaceholder = <String, String>{'name': 'To be checked/verified'};
 
   static const _unset = Object();
 
@@ -236,7 +188,6 @@ class CaptureSession {
     QCVerdict? verdict,
     List<QCSubReason>? subReasons,
     String? productTitle,
-    SellerAccount? account,
     Object? remarks = _unset,
   }) {
     return CaptureSession(
@@ -266,7 +217,6 @@ class CaptureSession {
       verdict: verdict ?? this.verdict,
       subReasons: subReasons ?? this.subReasons,
       productTitle: productTitle ?? this.productTitle,
-      account: account ?? this.account,
       remarks: identical(remarks, _unset) ? this.remarks : remarks as String?,
     );
   }
@@ -306,7 +256,7 @@ class CaptureSession {
       'order_id': orderId,
       'awb': awb,
       'mode': mode.name.toUpperCase(),
-      if (account != null) 'account': account!.toJson(),
+      'account': accountPlaceholder,
       if (remarks != null && remarks!.trim().isNotEmpty) 'remarks': remarks!.trim(),
       'session_started_at': sessionStartedAt.toIso8601String(),
       if (videoStartedAt != null) 'video_started_at': videoStartedAt!.toIso8601String(),

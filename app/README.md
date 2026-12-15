@@ -7,13 +7,11 @@ on the phone (backend sync was removed in 2.0.0 patch 8).
 
 ## Flow
 
-- **Accounts**: the home screen has four buttons — **Badeja Enterprises** and
-  **MobiFix Traders**, each with its own PK (Pack) and RT (Unpack). The account
-  is saved with every shipment: an `account` section (`name` + `code`) in
-  `meta.json`, `account=` on every activity-log line, and a `-BD` / `-MF` tag
-  on draft file names so a draft finished later from the Gallery keeps it
-  (drafts from before this have none — set it in Edit order). Edit order also
-  changes an order's account. The volume keys open the account used last.
+- **Account**: the app does not pick a seller account. Every `meta.json` gets
+  an `account` section that reads `To be checked/verified`; the office-PC script
+  that files the folders replaces it with the real account (Badeja Enterprises /
+  MobiFix Traders). An `account` already in a `meta.json` is never overwritten
+  when the app re-saves the order (Edit order, drafts finished later).
 - **PK** — scan the order label (barcode/OCR) → record packing video →
   front/back photos → saved to `{orderId}-PK/`.
 - **RT** — record unpacking → QC verdict (OK / DAMAGED / DIFFERENT /

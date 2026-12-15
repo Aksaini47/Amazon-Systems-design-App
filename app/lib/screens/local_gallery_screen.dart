@@ -1292,8 +1292,6 @@ class _OrderDetailScreenState extends State<_OrderDetailScreen> {
     });
     final originalRemarks = (meta?['remarks'] as String? ?? '').trim();
     final remarksCtrl = TextEditingController(text: originalRemarks);
-    final originalAccount = SellerAccount.fromJson(meta?['account']);
-    SellerAccount? selectedAccount = originalAccount;
     QCVerdict? selectedVerdict = currentVerdict;
     QCSubReason? selectedSub = currentSub;
     final originalStartedAt =
@@ -1446,20 +1444,6 @@ class _OrderDetailScreenState extends State<_OrderDetailScreen> {
                       ),
                     ),
                   ],
-                  const SizedBox(height: 16),
-                  const Text('Account', style: TextStyle(color: RfColors.textSecondary, fontSize: 12)),
-                  const SizedBox(height: 8),
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: 8,
-                    children: SellerAccount.values.map((a) {
-                      return RfChip(
-                        label: a.label,
-                        active: selectedAccount == a,
-                        onPressed: () => setSheetState(() => selectedAccount = a),
-                      );
-                    }).toList(),
-                  ),
                   if (mode == CaptureMode.rt) ...[
                     const SizedBox(height: 16),
                     const Text('QC verdict', style: TextStyle(color: RfColors.textSecondary, fontSize: 12)),
@@ -1554,7 +1538,6 @@ class _OrderDetailScreenState extends State<_OrderDetailScreen> {
                                               remarksCtrl.text.trim() != originalRemarks
                                           ? remarksCtrl.text.replaceAll(RegExp(r'\s+'), ' ').trim()
                                           : null,
-                                      account: selectedAccount != originalAccount ? selectedAccount : null,
                                     );
                                     if (ctx.mounted) Navigator.pop(ctx, newPath);
                                   } catch (e) {
@@ -2086,15 +2069,6 @@ class _DraftDetailScreenState extends State<_DraftDetailScreen> {
     return total;
   }
 
-  /// The seller account tagged in a draft's file names, or null.
-  SellerAccount? _draftAccount(String videoPath, Iterable<String> photoPaths) {
-    for (final path in [videoPath, ...photoPaths]) {
-      final account = SellerAccount.fromDraftFileName(path.split(Platform.pathSeparator).last);
-      if (account != null) return account;
-    }
-    return null;
-  }
-
   Future<void> _finishSave() async {
     if (_saving) return;
     final modeStr = session['mode'] as String;
@@ -2195,9 +2169,6 @@ class _DraftDetailScreenState extends State<_DraftDetailScreen> {
         photosBySide: photos,
         verdict: verdict,
         subReasons: subReasons,
-        // The account rides in the draft file names; drafts from before
-        // accounts existed have none and can be set later in Edit order.
-        account: _draftAccount(videoPath, photos.values),
         remarks: barcode['remarks'],
         storage: _storage,
       );
