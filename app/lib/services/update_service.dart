@@ -37,7 +37,7 @@ class UpdateService {
   /// changelog already display?"; everything before the colon is the
   /// associated release version.
   static const String latestChangelog =
-      '2.1.0+14:33 - Home now has 4 buttons: Badeja Enterprises and MobiFix Traders, each with Pack and Unpack - the account is saved with every shipment. Returns: new optional Remarks box under AWB / Order ID. Order ID, AWB and Remarks open the full Gboard with voice typing.';
+      '2.1.0+14:34 - Fix: voice typing (Gboard mic) no longer stops after a few digits in Order ID and AWB. Home is back to the two buttons (PK / RT); the account is now left as "To be checked/verified" in the JSON for the office script to fill in. Remarks box stays.';
 
   static const _kLastSeenPatchKey = 'shorebird_last_seen_patch_v1';
   static const _kLastSeenBuildKey = 'shorebird_last_seen_build_v1';
