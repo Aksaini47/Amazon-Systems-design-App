@@ -4,6 +4,7 @@ import 'package:image_picker/image_picker.dart';
 
 import '../models/capture_session.dart';
 import '../utils/image_processing.dart';
+import '../utils/order_id_input_formatter.dart';
 import 'activity_log_service.dart';
 import 'camera_settings_service.dart';
 import 'local_storage_service.dart';
@@ -95,6 +96,7 @@ class DraftSaveService {
     String? remarks,
     LocalStorageService? storage,
   }) async {
+    orderId = OrderIdFormat.clean(orderId);
     final local = storage ?? LocalStorageService();
     final timestampOnPhotos = await CameraSettingsService.getTimestampImage();
 

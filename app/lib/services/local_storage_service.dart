@@ -11,6 +11,7 @@ import 'file_naming_service.dart';
 import 'camera_settings_service.dart';
 import 'activity_log_service.dart';
 import '../utils/image_processing.dart';
+import '../utils/order_id_input_formatter.dart';
 
 /// Core local storage — handles all file I/O for orders.
 /// Uses configurable storage path from CameraSettingsService.
@@ -1100,7 +1101,9 @@ class LocalStorageService {
     DateTime? newSessionStartedAt,
     String? remarks,
   }) async {
-    final trimmed = newBareOrderId.trim();
+    // Spaces between the digits of a typed / spoken id become the real shape,
+    // never underscores in the folder name (OrderIdFormat.clean).
+    final trimmed = OrderIdFormat.clean(newBareOrderId);
     if (trimmed.isEmpty) {
       throw ArgumentError('Order ID is required');
     }

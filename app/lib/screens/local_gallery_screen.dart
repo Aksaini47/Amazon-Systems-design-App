@@ -11,6 +11,7 @@ import '../services/local_storage_service.dart';
 import '../utils/debug_session_log.dart';
 import '../utils/draft_sessions.dart';
 import '../utils/order_id_input_formatter.dart';
+import '../utils/order_id_matcher.dart';
 import '../theme/rf_colors.dart';
 import '../theme/rf_glass.dart';
 import '../widgets/rf_button.dart';
@@ -972,6 +973,15 @@ class _OrderDetailScreen extends StatefulWidget {
   @override State<_OrderDetailScreen> createState() => _OrderDetailScreenState();
 }
 
+/// True when an edited Order ID would not be recognised by the other systems:
+/// not an Amazon / website shape and not a valid return AWB either. An
+/// untouched id never counts, so old odd names are not nagged about.
+bool _orderIdLooksOff(String text, String original) {
+  final cleaned = OrderIdFormat.clean(text);
+  if (cleaned.isEmpty || cleaned == original) return false;
+  return !isOrderIdShape(cleaned) && !isValidReturnAwb(cleaned);
+}
+
 class _OrderDetailScreenState extends State<_OrderDetailScreen> {
   late Map<String, dynamic> order;
   bool _savingEdit = false;
@@ -1274,6 +1284,22 @@ class _OrderDetailScreenState extends State<_OrderDetailScreen> {
     }
 
     final orderCtrl = TextEditingController(text: bareId);
+    // Kept exactly as typed or dictated while the field is in use (changing it
+    // under the keyboard switches Gboard's voice typing off); tidied into its
+    // real shape - 407-1234567-1234567 - when the field is left, and again on
+    // save (OrderIdFormat.clean), so spoken digits never reach a folder name
+    // as underscores.
+    final orderFocus = FocusNode();
+    orderFocus.addListener(() {
+      if (orderFocus.hasFocus) return;
+      final cleaned = OrderIdFormat.clean(orderCtrl.text);
+      if (orderCtrl.text != cleaned) {
+        orderCtrl.value = TextEditingValue(
+          text: cleaned,
+          selection: TextSelection.collapsed(offset: cleaned.length),
+        );
+      }
+    });
     final originalAwb = (meta?['awb'] as String? ?? '').trim();
     final awbCtrl = TextEditingController(text: originalAwb);
     // The AWB is kept exactly as typed or dictated while the field is in use
@@ -1341,15 +1367,23 @@ class _OrderDetailScreenState extends State<_OrderDetailScreen> {
                   const SizedBox(height: 16),
                   TextField(
                     controller: orderCtrl,
+                    focusNode: orderFocus,
                     style: const TextStyle(color: RfColors.textPrimary, fontFamily: 'monospace'),
                     // Full Gboard with the voice mic (suggestions on).
                     keyboardType: TextInputType.text,
                     autocorrect: false,
                     textInputAction: TextInputAction.next,
                     onChanged: (_) => setSheetState(() => saveError = null),
-                    decoration: const InputDecoration(
+                    decoration: InputDecoration(
                       labelText: 'Order ID',
-                      labelStyle: TextStyle(color: RfColors.textSecondary),
+                      labelStyle: const TextStyle(color: RfColors.textSecondary),
+                      // Not blocking (an AWB-named order is legitimate), but a
+                      // typo here hides the order from every other system.
+                      helperText: _orderIdLooksOff(orderCtrl.text, bareId)
+                          ? "Doesn't look like an Order ID (407-1234567-1234567 or RF-YYMMDD-NNNN) - check it"
+                          : null,
+                      helperMaxLines: 2,
+                      helperStyle: const TextStyle(color: RfColors.amber, fontSize: 11, fontWeight: FontWeight.w600),
                       enabledBorder: OutlineInputBorder(borderSide: BorderSide(color: RfColors.border)),
                       focusedBorder: OutlineInputBorder(borderSide: BorderSide(color: RfColors.action)),
                     ),
@@ -1515,7 +1549,7 @@ class _OrderDetailScreenState extends State<_OrderDetailScreen> {
                           onPressed: (_savingEdit ||
                                   rtAwbBlocked ||
                                   subMissing ||
-                                  orderCtrl.text.trim().isEmpty)
+                                  OrderIdFormat.clean(orderCtrl.text).isEmpty)
                               ? null
                               : () async {
                                   setSheetState(() {
@@ -1525,7 +1559,7 @@ class _OrderDetailScreenState extends State<_OrderDetailScreen> {
                                   try {
                                     final newPath = await _storage.updateOrderMetadata(
                                       folderKey: folderKey,
-                                      newBareOrderId: orderCtrl.text.trim(),
+                                      newBareOrderId: OrderIdFormat.clean(orderCtrl.text),
                                       awb: AwbFormat.canonical(awbCtrl.text),
                                       verdict: mode == CaptureMode.rt ? selectedVerdict : null,
                                       subReasons: mode == CaptureMode.rt && selectedSub != null
@@ -1562,6 +1596,7 @@ class _OrderDetailScreenState extends State<_OrderDetailScreen> {
     );
 
     orderCtrl.dispose();
+    orderFocus.dispose();
     awbCtrl.dispose();
     awbFocus.dispose();
     remarksCtrl.dispose();

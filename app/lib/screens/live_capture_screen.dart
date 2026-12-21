@@ -19,6 +19,7 @@ import '../services/crash_reporting.dart';
 import '../services/activity_log_service.dart';
 import '../utils/volume_button_service.dart';
 import '../utils/image_processing.dart';
+import '../utils/order_id_input_formatter.dart';
 import '../widgets/rf_button.dart';
 import '../config/app_config.dart';
 import 'barcode_save_popup.dart';
@@ -1829,8 +1830,9 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> with TickerProvid
     setState(() { _isSaving = true; _phase = CapturePhase.saving; });
 
     try {
-      final orderId = _session.orderId;
-      if (orderId == null) throw Exception('No order ID - barcode not captured');
+      final rawOrderId = _session.orderId;
+      if (rawOrderId == null) throw Exception('No order ID - barcode not captured');
+      final orderId = OrderIdFormat.clean(rawOrderId);
 
       final videoPath = _session.videoPath;
       if (videoPath == null) throw Exception('No video recorded');

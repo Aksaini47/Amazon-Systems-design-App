@@ -23,6 +23,26 @@ abstract final class OrderIdFormat {
     return _amazon(upper);
   }
 
+  /// An Order ID as it is STORED (folder, file names, meta.json): a typed or
+  /// dictated one with spaces / dots / underscores between its digits
+  /// ("17190 8611 505 15510") is put into its real shape
+  /// (`171-9086115-0515510`). Anything else - an AWB used as the order name,
+  /// an unusual id - is returned as typed (trimmed), so nothing is guessed.
+  ///
+  /// Without this a spoken id was stored with underscores
+  /// (`17190_8611_505_15510-RT`), no system could match the folder to its
+  /// order, and the claim was missed (2026-12-21).
+  static String clean(String raw) {
+    final t = raw.trim();
+    final digits = _digitsOf(t);
+    if (RegExp(r'^[0-9\s_.,/\-]+$').hasMatch(t) && digits.length == 17) {
+      return _amazon(digits);
+    }
+    final website = RegExp(r'^[Rr][Ff][\s_.\-]*([0-9\s_.\-]+)$').firstMatch(t);
+    if (website != null && _digitsOf(website.group(1)!).length == 10) return _website(t.toUpperCase());
+    return t;
+  }
+
   static String _website(String upper) {
     final digits = _digitsOf(upper);
     final capped = digits.length > 10 ? digits.substring(0, 10) : digits;

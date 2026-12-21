@@ -1,5 +1,7 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:repairfully_camera/models/capture_session.dart';
 import 'package:repairfully_camera/services/awb_classifier.dart';
+import 'package:repairfully_camera/services/file_naming_service.dart';
 import 'package:repairfully_camera/utils/order_id_input_formatter.dart';
 import 'package:repairfully_camera/utils/order_id_matcher.dart';
 
@@ -78,6 +80,41 @@ void main() {
     test('a blank field stays blank', () {
       expect(type(''), '');
       expect(type('   '), '');
+    });
+  });
+
+  // 2026-12-21: a spoken Order ID ("17190 8611 505 15510") was stored with
+  // underscores - folder 17190_8611_505_15510-RT - so no other system matched
+  // it, the dashboard said "not received" and the claim was missed.
+  group('OrderIdFormat.clean - the Order ID as it is stored', () {
+    test('the incident: spaces / underscores between the digits become the real shape', () {
+      expect(OrderIdFormat.clean('17190 8611 505 15510'), '171-9086115-0515510');
+      expect(OrderIdFormat.clean('17190_8611_505_15510'), '171-9086115-0515510',
+          reason: 'also repairs an id that was already stored the wrong way');
+      expect(OrderIdFormat.clean('  171 9086115 0515510 '), '171-9086115-0515510');
+      expect(OrderIdFormat.clean('171.9086115.0515510'), '171-9086115-0515510');
+      expect(OrderIdFormat.clean('171-9086115-0515510'), '171-9086115-0515510');
+      expect(OrderIdFormat.clean('17190861150515510'), '171-9086115-0515510');
+    });
+
+    test('the folder name is then the Order ID, never underscores', () {
+      expect(FileNamingService.orderFolderName(OrderIdFormat.clean('17190 8611 505 15510'), CaptureMode.rt),
+          '171-9086115-0515510-RT');
+    });
+
+    test('the website id, spaced or lower case, comes back as RF-YYMMDD-NNNN', () {
+      expect(OrderIdFormat.clean('RF 261104 0004'), 'RF-261104-0004');
+      expect(OrderIdFormat.clean('rf-261104-0004'), 'RF-261104-0004');
+      expect(OrderIdFormat.clean('RF2611040004'), 'RF-261104-0004');
+    });
+
+    test('nothing else is guessed: AWBs and odd ids stay as typed (trimmed)', () {
+      expect(OrderIdFormat.clean('515338122916'), '515338122916', reason: 'a 12-digit AWB');
+      expect(OrderIdFormat.clean('EK123456789IN'), 'EK123456789IN');
+      expect(OrderIdFormat.clean('1719086115051551'), '1719086115051551', reason: '16 digits');
+      expect(OrderIdFormat.clean('171 9086115 0515510 1'), '171 9086115 0515510 1', reason: '18 digits');
+      expect(OrderIdFormat.clean('RF 2611'), 'RF 2611');
+      expect(OrderIdFormat.clean('  '), '');
     });
   });
 
