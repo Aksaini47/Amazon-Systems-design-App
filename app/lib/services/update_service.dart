@@ -37,7 +37,7 @@ class UpdateService {
   /// changelog already display?"; everything before the colon is the
   /// associated release version.
   static const String latestChangelog =
-      '2.1.0+14:34 - Fix: voice typing (Gboard mic) no longer stops after a few digits in Order ID and AWB. Home is back to the two buttons (PK / RT); the account is now left as "To be checked/verified" in the JSON for the office script to fill in. Remarks box stays.';
+      '2.1.0+14:35 - Order ID: bolkar bhari ID ab folder mein underscores nahi banati. Edit order mein ID field chhodte hi aur Save par 407-1234567-1234567 shape mein ho jaati hai. Galat dikhne wali ID par peeli chetavni aati hai.';
 
   static const _kLastSeenPatchKey = 'shorebird_last_seen_patch_v1';
   static const _kLastSeenBuildKey = 'shorebird_last_seen_build_v1';
