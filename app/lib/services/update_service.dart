@@ -3,7 +3,6 @@ import 'package:flutter/foundation.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:shorebird_code_push/shorebird_code_push.dart';
-import '../utils/debug_session_log.dart';
 
 /// Centralized Shorebird code-push wrapper.
 ///
@@ -70,37 +69,27 @@ class UpdateService {
     }
   }
 
-  /// Background-check + silent-download. Idempotent — safe to call from
-  /// many places. Logs progress but never blocks UI; the download happens
-  /// off the main isolate inside the Shorebird native code.
+  static Future<bool>? _silent;
+
+  /// Background-check + silent-download. Safe to call from many places: a
+  /// call made while one is running joins it instead of downloading twice.
+  /// Never blocks UI; the download happens off the main isolate inside the
+  /// Shorebird native code.
   ///
   /// Returns true if a patch is staged for next launch.
-  static Future<bool> checkAndDownloadSilently() async {
+  static Future<bool> checkAndDownloadSilently() =>
+      _silent ??= _checkAndDownload().whenComplete(() => _silent = null);
+
+  /// Completes when the check running now (if any) is over.
+  static Future<void> get pendingCheck async => _silent;
+
+  static Future<bool> _checkAndDownload() async {
     if (!_updater.isAvailable) {
       debugPrint('UpdateService: Shorebird engine not linked — skip silent check');
       return false;
     }
     try {
       final status = await _updater.checkForUpdate();
-      // #region agent log
-      String? installedBuild;
-      try {
-        final info = await PackageInfo.fromPlatform();
-        installedBuild = '${info.version}+${info.buildNumber}';
-      } catch (_) {}
-      final currentPatch = await currentPatchNumber();
-      DebugSessionLog.log(
-        location: 'update_service.dart:checkAndDownloadSilently',
-        message: 'shorebird check result',
-        hypothesisId: 'H1',
-        data: {
-          'status': status.name,
-          'installedBuild': installedBuild,
-          'currentPatch': currentPatch,
-          'nextPatch': await nextPatchNumber(),
-        },
-      );
-      // #endregion
       switch (status) {
         case UpdateStatus.outdated:
           debugPrint('UpdateService: outdated → downloading patch silently');
@@ -136,6 +125,8 @@ class UpdateService {
       );
     }
     try {
+      // Never two downloads at once: let the background one finish first.
+      await pendingCheck.timeout(const Duration(minutes: 1));
       final status = await _updater.checkForUpdate();
       switch (status) {
         case UpdateStatus.outdated:
@@ -144,7 +135,7 @@ class UpdateService {
           return UpdateCheckResult(
             outcome: UpdateOutcome.downloaded,
             patchNumber: next,
-            message: 'Update downloaded. Restart the app to apply.',
+            message: 'Update downloaded. $_restartHint',
           );
         case UpdateStatus.upToDate:
           return UpdateCheckResult(
@@ -156,7 +147,7 @@ class UpdateService {
           return UpdateCheckResult(
             outcome: UpdateOutcome.restartRequired,
             patchNumber: next,
-            message: 'Update ready. Restart the app to apply.',
+            message: 'Update ready. $_restartHint',
           );
         case UpdateStatus.unavailable:
           return UpdateCheckResult(
@@ -164,13 +155,22 @@ class UpdateService {
             message: await _unavailableMessage(),
           );
       }
-    } catch (e) {
-      return UpdateCheckResult(
+    } on TimeoutException {
+      return const UpdateCheckResult(
         outcome: UpdateOutcome.failed,
-        message: 'Update check failed: $e',
+        message: 'An update is still downloading. Try again in a few minutes.',
+      );
+    } catch (e) {
+      debugPrint('UpdateService: manual check failed — $e');
+      return const UpdateCheckResult(
+        outcome: UpdateOutcome.failed,
+        message: 'Update check failed. Check the internet and try again.',
       );
     }
   }
+
+  /// A patch only goes live on a cold start; switching apps is not enough.
+  static const _restartHint = 'Close the app from Recents and open it again.';
 
   static String _unavailableReason() =>
       kReleaseMode ? 'not a Shorebird release APK' : 'debug build';
@@ -229,35 +229,9 @@ class UpdateService {
         if (installedBuild != null) {
           await prefs.setString(_kLastSeenBuildKey, installedBuild);
         }
-        // #region agent log
-        DebugSessionLog.log(
-          location: 'update_service.dart:consumePendingChangelog',
-          message: 'changelog will show',
-          hypothesisId: 'H1',
-          data: {
-            'patchUpdated': patchUpdated,
-            'buildUpdated': buildUpdated,
-            'currentPatch': currentPatch,
-            'installedBuild': installedBuild,
-          },
-        );
-        // #endregion
         return latestChangelog;
       }
 
-      // #region agent log
-      DebugSessionLog.log(
-        location: 'update_service.dart:consumePendingChangelog',
-        message: 'no changelog banner',
-        hypothesisId: 'H1',
-        data: {
-          'lastSeenPatch': lastSeenPatch,
-          'currentPatch': currentPatch,
-          'lastSeenBuild': lastSeenBuild,
-          'installedBuild': installedBuild,
-        },
-      );
-      // #endregion
       return null;
     } catch (e) {
       debugPrint('UpdateService: consumePendingChangelog failed — $e');

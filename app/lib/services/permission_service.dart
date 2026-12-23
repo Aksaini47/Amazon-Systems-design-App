@@ -3,45 +3,21 @@ import 'package:flutter/foundation.dart';
 import 'package:permission_handler/permission_handler.dart';
 
 class PermissionService {
-  /// Request all required permissions for camera app
+  /// Camera and microphone. Stops after a refused camera: without it there is
+  /// nothing to record, so nothing else is asked. File access is asked on its
+  /// own ([requestStoragePermission]), so its settings page opens only once.
+  /// It covers photos and videos as well: Android 13 and later would ask about
+  /// those twice more, for nothing.
   static Future<Map<Permission, PermissionStatus>> requestCameraPermissions() async {
     final results = <Permission, PermissionStatus>{};
 
     // Camera permission (required for video/photo)
     results[Permission.camera] = await Permission.camera.request();
 
+    if (!results[Permission.camera]!.isGranted) return results;
+
     // Microphone permission (for audio recording)
     results[Permission.microphone] = await Permission.microphone.request();
-
-    // Request MANAGE_EXTERNAL_STORAGE for Android 11+ (critical for file access)
-    final deviceInfo = DeviceInfoPlugin();
-    final androidInfo = await deviceInfo.androidInfo;
-    if (androidInfo.version.sdkInt >= 30) {
-      // Android 11+ needs MANAGE_EXTERNAL_STORAGE
-      results[Permission.manageExternalStorage] = await Permission.manageExternalStorage.request();
-      debugPrint('MANAGE_EXTERNAL_STORAGE status: ${results[Permission.manageExternalStorage]}');
-    } else {
-      // Storage permission for Android 10 and below
-      if (await Permission.storage.isGranted) {
-        results[Permission.storage] = PermissionStatus.granted;
-      } else {
-        results[Permission.storage] = await Permission.storage.request();
-      }
-    }
-
-    // Photos permission (for saving images on Android 13+)
-    if (await Permission.photos.isGranted) {
-      results[Permission.photos] = PermissionStatus.granted;
-    } else {
-      results[Permission.photos] = await Permission.photos.request();
-    }
-
-    // Videos permission (for saving videos on Android 13+)
-    if (await Permission.videos.isGranted) {
-      results[Permission.videos] = PermissionStatus.granted;
-    } else {
-      results[Permission.videos] = await Permission.videos.request();
-    }
 
     return results;
   }
@@ -98,5 +74,16 @@ class PermissionService {
   /// Open app settings if permissions permanently denied
   static Future<bool> openSettings() async {
     return await openAppSettings();
+  }
+
+  /// Opens the page where file access is switched on. From Android 11 on it has
+  /// one of its own, "All files access", that is hard to find from the app's.
+  static Future<void> openStorageSettings() async {
+    final androidInfo = await DeviceInfoPlugin().androidInfo;
+    if (androidInfo.version.sdkInt >= 30) {
+      await Permission.manageExternalStorage.request();
+    } else {
+      await openAppSettings();
+    }
   }
 }

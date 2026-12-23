@@ -5,7 +5,9 @@ import 'package:flutter/services.dart';
 import 'package:video_player/video_player.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 import '../theme/rf_colors.dart';
+import '../utils/system_bars.dart';
 import '../utils/video_gestures.dart';
+import 'rf_button.dart';
 
 /// In-app video player for the gallery (order and draft detail screens).
 ///
@@ -18,10 +20,12 @@ import '../utils/video_gestures.dart';
 ///  - Real full screen: immersive, screen kept awake, rotate button, swipe
 ///    down to close. The SAME controller is handed over, so playback carries
 ///    straight on from the inline view and back.
-///  - Pauses when the app goes to the background; replay at the end; 0.5x-2x
-///    speed chip.
+///  - Pauses when the app goes to the background or another screen, sheet or
+///    dialog opens on top; replay at the end; 0.5x-2x speed chip.
 ///
-/// [RfVideoPlayer] is the inline view (it owns the controller).
+/// [RfVideoPlayer] is the inline view (it owns the controller). It plays the
+/// one file it was made for: give it a key with the path, so a renamed order
+/// gets a new player.
 class RfVideoPlayer extends StatefulWidget {
   final String path;
 
@@ -38,53 +42,89 @@ class RfVideoPlayer extends StatefulWidget {
 
 class _RfVideoPlayerState extends State<RfVideoPlayer> {
   VideoPlayerController? _ctrl;
-  bool _failed = false;
-  String? _errorMessage;
+  String? _error;
+
+  /// Full screen is a route of its own, but it shows this same video.
+  bool _fullscreen = false;
 
   @override
   void initState() {
     super.initState();
-    _init();
+    unawaited(_init());
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // Something opened on top (photo viewer, camera, a sheet): the sound would
+    // go on behind it, and the decoder would compete with the camera.
+    final covered = !(ModalRoute.isCurrentOf(context) ?? true);
+    if (!covered || _fullscreen) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && (_ctrl?.value.isPlaying ?? false)) unawaited(_ctrl!.pause());
+    });
   }
 
   Future<void> _init() async {
     try {
       final file = File(widget.path);
-      if (!await file.exists()) {
-        if (mounted) setState(() { _failed = true; _errorMessage = 'File missing'; });
+      final exists = await file.exists();
+      if (!mounted) return;
+      if (!exists) {
+        setState(() => _error = 'The video file is missing.');
         return;
       }
-      final c = VideoPlayerController.file(file);
+      final c = VideoPlayerController.file(file)..addListener(_onError);
       _ctrl = c;
       await c.initialize();
-      if (!mounted) return;
-      setState(() {});
+      if (mounted) setState(() {});
     } catch (e) {
       debugPrint('Video init failed: $e');
-      if (mounted) setState(() { _failed = true; _errorMessage = e.toString(); });
+      if (mounted) setState(() => _error = 'This video cannot be played.');
     }
+  }
+
+  /// The player broke down after it had started.
+  void _onError() {
+    if (!mounted || _error != null || !(_ctrl?.value.hasError ?? false)) return;
+    debugPrint('Video playback failed: ${_ctrl?.value.errorDescription}');
+    setState(() => _error = 'This video cannot be played.');
+  }
+
+  void _retry() {
+    unawaited(_ctrl?.dispose());
+    _ctrl = null;
+    setState(() => _error = null);
+    unawaited(_init());
+  }
+
+  Future<void> _openFullscreen(VideoPlayerController c) async {
+    _fullscreen = true;
+    await openRfVideoFullscreen(context, c);
+    _fullscreen = false;
   }
 
   @override
   void dispose() {
-    _ctrl?.dispose();
+    unawaited(_ctrl?.dispose());
     super.dispose();
   }
 
   Widget _box(Widget child) => Container(
         height: 200,
-        decoration: BoxDecoration(color: Colors.black, borderRadius: BorderRadius.circular(12)),
+        decoration: BoxDecoration(color: Colors.black, borderRadius: BorderRadius.circular(RfRadius.card)),
         child: Center(child: child),
       );
 
   @override
   Widget build(BuildContext context) {
-    if (_failed) {
+    if (_error != null) {
       return _box(Column(mainAxisSize: MainAxisSize.min, children: [
-        const Icon(Icons.broken_image, color: Colors.white24, size: 40),
-        const SizedBox(height: 8),
-        Text(_errorMessage ?? 'Could not load video',
-            style: const TextStyle(color: RfColors.textSecondary, fontSize: 12)),
+        const Icon(Icons.videocam_off_outlined, color: RfColors.textMuted, size: 36),
+        const SizedBox(height: RfSpace.sm),
+        Text(_error!, textAlign: TextAlign.center, style: RfType.caption),
+        const SizedBox(height: RfSpace.sm),
+        RfButton.secondary(label: 'Try again', size: RfButtonSize.small, onPressed: _retry),
       ]));
     }
     final c = _ctrl;
@@ -94,9 +134,11 @@ class _RfVideoPlayerState extends State<RfVideoPlayer> {
 
     final aspect = videoDisplayAspect(size: c.value.size, aspectRatio: c.value.aspectRatio);
     return LayoutBuilder(builder: (context, constraints) {
-      final h = (constraints.maxWidth / aspect).clamp(220.0, 520.0);
+      // Never the whole screen: the page around it must stay reachable.
+      final tallest = (MediaQuery.sizeOf(context).height * 0.6).clamp(220.0, 520.0);
+      final h = (constraints.maxWidth / aspect).clamp(220.0, tallest);
       return ClipRRect(
-        borderRadius: BorderRadius.circular(12),
+        borderRadius: BorderRadius.circular(RfRadius.card),
         child: Container(
           height: h,
           color: Colors.black,
@@ -108,7 +150,7 @@ class _RfVideoPlayerState extends State<RfVideoPlayer> {
               _OverlayIconButton(
                 icon: Icons.fullscreen_rounded,
                 tooltip: 'Full screen',
-                onPressed: () => openRfVideoFullscreen(context, c),
+                onPressed: () => unawaited(_openFullscreen(c)),
               ),
             ],
           ),
@@ -140,14 +182,13 @@ class _RfVideoFullscreenPageState extends State<_RfVideoFullscreenPage> {
   @override
   void initState() {
     super.initState();
-    SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+    hideSystemBars();
     _keepAwake(true);
   }
 
   @override
   void dispose() {
-    // Same restore the capture screen does when it leaves.
-    SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    showSystemBars();
     SystemChrome.setPreferredOrientations(DeviceOrientation.values);
     _keepAwake(false);
     super.dispose();
@@ -714,7 +755,7 @@ class _OverlayIconButton extends StatelessWidget {
           height: size,
           child: Material(
             color: Colors.black.withAlpha(120),
-            shape: const CircleBorder(),
+            shape: const CircleBorder(side: BorderSide(color: Colors.white24)),
             clipBehavior: Clip.antiAlias,
             // The whole disc is the touch target, not just a 48 dp core.
             child: InkWell(
@@ -954,7 +995,7 @@ class _SeekPainter extends CustomPainter {
         );
 
     canvas.drawRRect(bar(left, right), Paint()..color = Colors.white24);
-    canvas.drawRRect(bar(left, x), Paint()..color = RfColors.pkAccent);
+    canvas.drawRRect(bar(left, x), Paint()..color = RfColors.action);
 
     final r = active ? 10.0 : 7.0;
     canvas.drawCircle(Offset(x, cy), r + 1.5, Paint()..color = Colors.black38);

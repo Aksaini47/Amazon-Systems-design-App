@@ -1,44 +1,37 @@
-import 'dart:math' as math;
-import 'dart:ui';
-
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'rf_colors.dart';
 
-/// Glass design tokens + reusable surfaces for RF Logger.
+/// Surfaces for RF Logger.
 ///
-/// 2026-10-10 revamp (Sir): the look is tinted liquid glass on a warm dark
-/// grey canvas — translucent tint with a vertical sheen, a thin gradient rim
-/// (bright top-left, dim bottom-right) and a short specular arc on the top
-/// edge ([RfGlassSurface]). Backdrop blur is reserved for the few surfaces
-/// that sit over something worth blurring (dialogs, sheets); over a live
-/// camera texture it would re-run every frame, so camera chrome keeps it off.
+/// 2026-10-10 (Sir): warm dark-grey canvas in the style of the Claude desktop
+/// app, pill-shaped controls.
+/// 2026-12-23 (Sir): matte. The bright gradient rim and the white arc on every
+/// button are gone; a surface is now one calm fill with a hairline around it,
+/// so the only thing that stands out on a screen is the button that matters.
+///
+/// Controls over the LIVE camera use a smoky black fill ([RfColors.smoke]) and
+/// never a backdrop blur, which would re-run on every camera frame.
 class RfGlass {
   RfGlass._();
 
-  static const double blurLight = 8;
-  static const double blurStandard = 14;
-  static const double blurHeavy = 22;
-
-  /// Primary translucent panel fill.
+  /// Translucent panel fill.
   static Color fill([double opacity = 0.14]) => RfColors.glassFill(opacity);
 
-  /// Slightly denser panel (modals).
+  /// Denser panel.
   static Color fillElevated([double opacity = 0.22]) =>
       RfColors.glassElevated(opacity);
 
-  /// Hairline glass border.
+  /// Hairline border.
   static Color border([double opacity = 0.28]) =>
-      Colors.white.withValues(alpha: opacity);
-
-  /// Inner top-edge highlight (simulates light refraction).
-  static Color highlight([double opacity = 0.10]) =>
       Colors.white.withValues(alpha: opacity);
 
   static BorderRadius radius([double r = RfRadius.card]) =>
       BorderRadius.circular(r);
 
+  /// Card look: one flat fill and a hairline. No shadow: over a translucent
+  /// fill it only ever showed through as a muddy band.
   static BoxDecoration decoration({
     double radius = RfRadius.card,
     Color? tint,
@@ -47,71 +40,10 @@ class RfGlass {
   }) {
     return BoxDecoration(
       borderRadius: BorderRadius.circular(radius),
-      gradient: LinearGradient(
-        begin: Alignment.topLeft,
-        end: Alignment.bottomRight,
-        colors: [
-          (tint ?? fill(0.16)).withValues(alpha: ((tint ?? fill(0.16)).a * 1.15).clamp(0.0, 1.0)),
-          tint ?? fill(0.10),
-        ],
-      ),
+      color: tint ?? RfColors.card,
       border: Border.all(
-        color: borderColor ?? border(0.14),
+        color: borderColor ?? RfColors.hairline,
         width: borderWidth,
-      ),
-    );
-  }
-
-  /// Liquid-glass decoration — like [decoration] but with a brighter
-  /// top-left specular highlight, evoking light refracting through curved
-  /// glass rather than a flat frosted panel. No box shadow on either: both
-  /// are drawn inside a ClipRRect over a translucent fill, so the shadow only
-  /// ever showed THROUGH the fill as a muddy darker band.
-  static BoxDecoration liquidDecoration({
-    double radius = RfRadius.lg,
-    Color? tint,
-    Color? borderColor,
-  }) {
-    final base = tint ?? fill(0.16);
-    return BoxDecoration(
-      borderRadius: BorderRadius.circular(radius),
-      gradient: LinearGradient(
-        begin: Alignment.topLeft,
-        end: Alignment.bottomRight,
-        colors: [
-          Color.lerp(base, Colors.white, 0.20)!.withValues(alpha: (base.a * 1.7).clamp(0.0, 1.0)),
-          base,
-          Color.lerp(base, Colors.black, 0.12)!.withValues(alpha: base.a),
-        ],
-        stops: const [0.0, 0.5, 1.0],
-      ),
-      border: Border.all(color: borderColor ?? border(0.20)),
-    );
-  }
-
-  /// Thin specular highlight along the top edge — pair with
-  /// [liquidDecoration] as a `Positioned` overlay to simulate light
-  /// catching curved glass.
-  static Widget specularArc({double radius = RfRadius.lg, double inset = 0.35}) {
-    return Positioned(
-      top: 1,
-      left: 0,
-      right: 0,
-      child: IgnorePointer(
-        child: Container(
-          height: 1.4,
-          margin: EdgeInsets.symmetric(horizontal: radius * inset),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(2),
-            gradient: LinearGradient(
-              colors: [
-                Colors.white.withValues(alpha: 0),
-                Colors.white.withValues(alpha: 0.5),
-                Colors.white.withValues(alpha: 0),
-              ],
-            ),
-          ),
-        ),
       ),
     );
   }
@@ -119,32 +51,23 @@ class RfGlass {
   /// Neutral warm-grey canvas gradient — barely there, just enough depth that
   /// the screen is not one flat slab.
   static LinearGradient meshGradient = const LinearGradient(
-    begin: Alignment.topLeft,
-    end: Alignment.bottomRight,
-    colors: [
-      Color(0xFF2B2B29),
-      Color(0xFF262624),
-      Color(0xFF222221),
-    ],
-    stops: [0.0, 0.5, 1.0],
+    begin: Alignment.topCenter,
+    end: Alignment.bottomCenter,
+    colors: [Color(0xFF282826), Color(0xFF242422)],
   );
 }
 
-/// Tinted liquid-glass surface — the one primitive behind every pill, chip
-/// and round control.
-///
-/// [tint] at [strength] opacity forms the glass: a clear glass is white at
-/// ~0.08, an accent button is its accent at ~0.7. A vertical sheen lightens
-/// the top edge, a thin gradient rim and a short specular arc are painted on
-/// top. No backdrop blur unless [blur] > 0 — see the class doc of this file.
+/// The one primitive behind every pill, chip and round control: [tint] at
+/// [strength] opacity, a whisper of light at the top edge and a hairline.
 class RfGlassSurface extends StatelessWidget {
   final Widget child;
   final Color tint;
   final double strength;
   final double radius;
   final bool pressed;
-  final double blur;
-  final bool shadow;
+
+  /// Hairline colour; null = the standard one.
+  final Color? borderColor;
   final EdgeInsetsGeometry? padding;
   final AlignmentGeometry? alignment;
   final double? width;
@@ -157,8 +80,7 @@ class RfGlassSurface extends StatelessWidget {
     this.strength = 0.08,
     this.radius = RfRadius.pill,
     this.pressed = false,
-    this.blur = 0,
-    this.shadow = false,
+    this.borderColor,
     this.padding,
     this.alignment,
     this.width,
@@ -167,111 +89,29 @@ class RfGlassSurface extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final deepen = pressed ? 0.08 : 0.0;
-    final top = Color.lerp(tint, Colors.white, pressed ? 0.08 : 0.17)!
-        .withValues(alpha: (strength + deepen + 0.09).clamp(0.0, 1.0));
-    final bottom = tint.withValues(alpha: (strength + deepen).clamp(0.0, 1.0));
-    final shape = BorderRadius.circular(radius);
-
-    Widget body = DecoratedBox(
+    // Pressed: a little lighter on dark fills, a little darker on light ones.
+    final light = tint.computeLuminance() > 0.5 && strength > 0.5;
+    final base = pressed ? Color.lerp(tint, light ? Colors.black : Colors.white, 0.10)! : tint;
+    final fill = base.withValues(alpha: strength);
+    return DecoratedBox(
       decoration: BoxDecoration(
-        borderRadius: shape,
+        borderRadius: BorderRadius.circular(radius),
         gradient: LinearGradient(
           begin: Alignment.topCenter,
           end: Alignment.bottomCenter,
-          colors: [top, bottom],
+          colors: [Color.lerp(base, Colors.white, 0.05)!.withValues(alpha: strength), fill],
         ),
-        boxShadow: shadow
-            ? [
-                BoxShadow(
-                  color: Colors.black.withValues(alpha: 0.20),
-                  blurRadius: 12,
-                  offset: const Offset(0, 4),
-                  spreadRadius: -2,
-                ),
-              ]
-            : null,
+        border: Border.all(color: borderColor ?? RfColors.hairline),
       ),
-      child: CustomPaint(
-        foregroundPainter: _GlassRimPainter(radius: radius, pressed: pressed),
-        child: Container(
-          width: width,
-          height: height,
-          padding: padding,
-          alignment: alignment,
-          child: child,
-        ),
+      child: Container(
+        width: width,
+        height: height,
+        padding: padding,
+        alignment: alignment,
+        child: child,
       ),
     );
-
-    if (blur > 0) {
-      body = ClipRRect(
-        borderRadius: shape,
-        child: BackdropFilter(
-          filter: ImageFilter.blur(sigmaX: blur, sigmaY: blur),
-          child: body,
-        ),
-      );
-    }
-    return body;
   }
-}
-
-class _GlassRimPainter extends CustomPainter {
-  final double radius;
-  final bool pressed;
-
-  const _GlassRimPainter({required this.radius, required this.pressed});
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    if (size.isEmpty) return;
-    final r = math.min(radius, math.min(size.width, size.height) / 2);
-    final rect = Offset.zero & size;
-    final k = pressed ? 0.7 : 1.0;
-
-    canvas.drawRRect(
-      RRect.fromRectAndRadius(rect.deflate(0.5), Radius.circular(math.max(0, r - 0.5))),
-      Paint()
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 1
-        ..shader = LinearGradient(
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-          colors: [
-            Colors.white.withValues(alpha: 0.62 * k),
-            Colors.white.withValues(alpha: 0.14 * k),
-            Colors.white.withValues(alpha: 0.30 * k),
-          ],
-          stops: const [0.0, 0.55, 1.0],
-        ).createShader(rect),
-    );
-
-    // Specular arc — only along the straight part of the top edge, otherwise
-    // it would stick out past the curved corners.
-    if (size.width - 2 * r > 14) {
-      final x0 = r + 3;
-      final x1 = size.width - r - 3;
-      canvas.drawLine(
-        Offset(x0, 1.3),
-        Offset(x1, 1.3),
-        Paint()
-          ..strokeWidth = 1.2
-          ..strokeCap = StrokeCap.round
-          ..shader = LinearGradient(
-            colors: [
-              Colors.white.withValues(alpha: 0),
-              Colors.white.withValues(alpha: 0.55 * k),
-              Colors.white.withValues(alpha: 0),
-            ],
-          ).createShader(Rect.fromLTRB(x0, 0, x1, 2)),
-      );
-    }
-  }
-
-  @override
-  bool shouldRepaint(covariant _GlassRimPainter old) =>
-      old.radius != radius || old.pressed != pressed;
 }
 
 /// Ambient background — neutral dark-grey gradient, with an optional grid
@@ -333,9 +173,7 @@ class _GlassGridPainter extends CustomPainter {
   bool shouldRepaint(covariant _GlassGridPainter old) => old.color != color;
 }
 
-/// Translucent panel. Backdrop blur only when [blurEnabled] — a zero-sigma
-/// BackdropFilter used to be inserted anyway, which still cost a compositing
-/// layer per card for nothing.
+/// Card / panel: flat fill, hairline, optional tap.
 class RfGlassContainer extends StatelessWidget {
   final Widget child;
   final EdgeInsetsGeometry? padding;
@@ -343,8 +181,6 @@ class RfGlassContainer extends StatelessWidget {
   final double radius;
   final Color? tint;
   final Color? borderColor;
-  final double blur;
-  final bool blurEnabled;
   final VoidCallback? onTap;
   final VoidCallback? onLongPress;
 
@@ -356,152 +192,108 @@ class RfGlassContainer extends StatelessWidget {
     this.radius = RfRadius.card,
     this.tint,
     this.borderColor,
-    this.blur = RfGlass.blurStandard,
-    this.blurEnabled = true,
     this.onTap,
     this.onLongPress,
   });
 
   @override
   Widget build(BuildContext context) {
-    final inner = DecoratedBox(
-      decoration: RfGlass.decoration(
-        radius: radius,
-        tint: tint,
-        borderColor: borderColor,
-      ),
-      child: Padding(
-        padding: padding ?? EdgeInsets.zero,
-        child: child,
-      ),
-    );
-    final content = ClipRRect(
-      borderRadius: BorderRadius.circular(radius),
-      child: blurEnabled
-          ? BackdropFilter(
-              filter: ImageFilter.blur(sigmaX: blur, sigmaY: blur),
-              child: inner,
-            )
-          : inner,
-    );
-
-    final wrapped = margin != null
-        ? Padding(padding: margin!, child: content)
-        : content;
-
-    if (onTap == null && onLongPress == null) return wrapped;
-
-    return Material(
-      color: Colors.transparent,
-      child: InkWell(
+    final shape = BorderRadius.circular(radius);
+    Widget content = Padding(padding: padding ?? EdgeInsets.zero, child: child);
+    if (onTap != null || onLongPress != null) {
+      content = InkWell(
         onTap: onTap,
         onLongPress: onLongPress,
-        borderRadius: BorderRadius.circular(radius),
+        borderRadius: shape,
         splashColor: Colors.white.withValues(alpha: 0.06),
-        highlightColor: Colors.white.withValues(alpha: 0.04),
-        child: wrapped,
+        highlightColor: Colors.white.withValues(alpha: 0.05),
+        child: content,
+      );
+    }
+    // The Material sits on top of the fill: a press is visible, also that of a
+    // list tile or a switch row inside the card.
+    content = DecoratedBox(
+      decoration: RfGlass.decoration(radius: radius, tint: tint, borderColor: borderColor),
+      child: ClipRRect(
+        borderRadius: shape,
+        child: Material(type: MaterialType.transparency, child: content),
       ),
     );
+    return margin == null ? content : Padding(padding: margin!, child: content);
   }
 }
 
-/// Liquid-glass card/container — heavier blur, specular top highlight,
-/// larger radius, and (when tappable) a press-morph: scale + the same
-/// 200ms/easeOut timing as the rest of the app's press feedback, evoking
-/// soft glass giving slightly under a touch. [blur] <= 0 skips the
-/// BackdropFilter entirely (use that over a live camera).
-class RfLiquidGlassContainer extends StatefulWidget {
+/// A big tappable card that gives slightly under the finger (Home's mode
+/// cards, the QC verdict cards).
+class RfPressCard extends StatefulWidget {
   final Widget child;
   final EdgeInsetsGeometry? padding;
   final double radius;
   final Color? tint;
   final Color? borderColor;
-  final double blur;
   final VoidCallback? onTap;
-  final VoidCallback? onLongPress;
 
-  const RfLiquidGlassContainer({
+  /// Read out by TalkBack; null = the texts inside the card.
+  final String? semanticLabel;
+
+  const RfPressCard({
     super.key,
     required this.child,
     this.padding,
     this.radius = RfRadius.lg,
     this.tint,
     this.borderColor,
-    this.blur = RfGlass.blurHeavy,
     this.onTap,
-    this.onLongPress,
+    this.semanticLabel,
   });
 
   @override
-  State<RfLiquidGlassContainer> createState() => _RfLiquidGlassContainerState();
+  State<RfPressCard> createState() => _RfPressCardState();
 }
 
-class _RfLiquidGlassContainerState extends State<RfLiquidGlassContainer> with SingleTickerProviderStateMixin {
-  late final AnimationController _ctrl;
-  late final Animation<double> _scale;
+class _RfPressCardState extends State<RfPressCard> {
+  bool _pressed = false;
 
-  @override
-  void initState() {
-    super.initState();
-    _ctrl = AnimationController(vsync: this, duration: RfDuration.press);
-    _scale = Tween<double>(begin: 1.0, end: 0.97)
-        .animate(CurvedAnimation(parent: _ctrl, curve: RfDuration.pressCurve));
-  }
-
-  @override
-  void dispose() {
-    _ctrl.dispose();
-    super.dispose();
+  void _set(bool v) {
+    if (_pressed != v && mounted) setState(() => _pressed = v);
   }
 
   @override
   Widget build(BuildContext context) {
-    final inner = Stack(
-      children: [
-        DecoratedBox(
-          decoration: RfGlass.liquidDecoration(
-            radius: widget.radius,
-            tint: widget.tint,
-            borderColor: widget.borderColor,
-          ),
-          child: Padding(
-            padding: widget.padding ?? EdgeInsets.zero,
-            child: widget.child,
-          ),
+    final tint = widget.tint ?? RfColors.card;
+    final card = AnimatedContainer(
+      duration: RfDuration.fade,
+      padding: widget.padding,
+      decoration: RfGlass.decoration(
+        radius: widget.radius,
+        tint: _pressed ? Color.alphaBlend(Colors.white.withValues(alpha: 0.06), tint) : tint,
+        borderColor: widget.borderColor,
+      ),
+      child: widget.child,
+    );
+    if (widget.onTap == null) return card;
+    return Semantics(
+      container: true,
+      button: true,
+      label: widget.semanticLabel,
+      excludeSemantics: widget.semanticLabel != null,
+      onTap: widget.semanticLabel != null ? widget.onTap : null,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTapDown: (_) => _set(true),
+        onTapUp: (_) => _set(false),
+        onTapCancel: () => _set(false),
+        onTap: () {
+          HapticFeedback.selectionClick();
+          widget.onTap!();
+        },
+        child: AnimatedScale(
+          scale: _pressed ? 0.98 : 1,
+          duration: RfDuration.press,
+          curve: RfDuration.pressCurve,
+          child: card,
         ),
-        RfGlass.specularArc(radius: widget.radius),
-      ],
-    );
-    final content = ClipRRect(
-      borderRadius: BorderRadius.circular(widget.radius),
-      child: widget.blur > 0
-          ? BackdropFilter(
-              filter: ImageFilter.blur(sigmaX: widget.blur, sigmaY: widget.blur),
-              child: inner,
-            )
-          : inner,
-    );
-
-    if (widget.onTap == null && widget.onLongPress == null) return content;
-
-    return GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onTapDown: (_) => _ctrl.forward(),
-      onTapUp: (_) => _ctrl.reverse(),
-      onTapCancel: () => _ctrl.reverse(),
-      onTap: widget.onTap == null
-          ? null
-          : () {
-              HapticFeedback.selectionClick();
-              widget.onTap!();
-            },
-      onLongPress: widget.onLongPress == null
-          ? null
-          : () {
-              HapticFeedback.mediumImpact();
-              widget.onLongPress!();
-            },
-      child: ScaleTransition(scale: _scale, child: content),
+      ),
     );
   }
 }
@@ -549,7 +341,6 @@ class RfGlassAppBar extends StatelessWidget implements PreferredSizeWidget {
   final Widget? titleWidget;
   final List<Widget>? actions;
   final Widget? leading;
-  final double? leadingWidth;
   final bool centerTitle;
   final PreferredSizeWidget? bottom;
 
@@ -559,7 +350,6 @@ class RfGlassAppBar extends StatelessWidget implements PreferredSizeWidget {
     this.titleWidget,
     this.actions,
     this.leading,
-    this.leadingWidth,
     this.centerTitle = false,
     this.bottom,
   });
@@ -570,14 +360,20 @@ class RfGlassAppBar extends StatelessWidget implements PreferredSizeWidget {
 
   @override
   Widget build(BuildContext context) {
+    final hasLeading = leading != null || (ModalRoute.of(context)?.impliesAppBarDismissal ?? false);
     return AppBar(
       backgroundColor: Colors.transparent,
       foregroundColor: RfColors.textPrimary,
       elevation: 0,
       scrolledUnderElevation: 0,
       centerTitle: centerTitle,
-      leading: leading,
-      leadingWidth: leadingWidth,
+      // An AppBar forces its leading to 56x56, which stretched our round
+      // buttons into big discs. Center gives them their own size back.
+      leading: leading == null ? null : Center(child: leading),
+      // The title sits close to the back arrow or button, at the same place on
+      // every screen, and leaves a 360 dp phone room for four buttons.
+      leadingWidth: leading == null ? 48 : 56,
+      titleSpacing: hasLeading ? 0 : RfSpace.page,
       title: titleWidget ??
           (title != null
               ? Text(
@@ -594,7 +390,7 @@ class RfGlassAppBar extends StatelessWidget implements PreferredSizeWidget {
   }
 }
 
-/// Bottom sheet shell — near-opaque elevated grey with a light blur.
+/// Bottom sheet shell — solid elevated grey, rounded top, hairline.
 class RfGlassSheet extends StatelessWidget {
   final Widget child;
   final double? maxHeightFactor;
@@ -611,54 +407,35 @@ class RfGlassSheet extends StatelessWidget {
         ? MediaQuery.sizeOf(context).height * maxHeightFactor!
         : null;
 
-    return ClipRRect(
-      borderRadius: const BorderRadius.vertical(top: Radius.circular(RfRadius.lg)),
-      child: BackdropFilter(
-        filter: ImageFilter.blur(
-          sigmaX: RfGlass.blurStandard,
-          sigmaY: RfGlass.blurStandard,
-        ),
-        child: Container(
-          constraints: maxH != null ? BoxConstraints(maxHeight: maxH) : null,
-          decoration: BoxDecoration(
-            gradient: LinearGradient(
-              begin: Alignment.topCenter,
-              end: Alignment.bottomCenter,
-              colors: [
-                RfGlass.fillElevated(0.90),
-                RfGlass.fillElevated(0.96),
-              ],
-            ),
-            border: Border(
-              top: BorderSide(color: RfGlass.border(0.22)),
-              left: BorderSide(color: RfGlass.border(0.10)),
-              right: BorderSide(color: RfGlass.border(0.10)),
-            ),
-          ),
-          child: child,
+    return Container(
+      constraints: maxH != null ? BoxConstraints(maxHeight: maxH) : null,
+      clipBehavior: Clip.antiAlias,
+      decoration: const ShapeDecoration(
+        color: RfColors.card,
+        shape: RoundedRectangleBorder(
+          side: BorderSide(color: RfColors.hairline),
+          borderRadius: BorderRadius.vertical(top: Radius.circular(RfRadius.sheet)),
         ),
       ),
+      child: child,
     );
   }
 }
 
-/// Glass-styled alert dialog wrapper.
-class RfGlassDialog extends StatelessWidget {
-  final Widget child;
-
-  const RfGlassDialog({super.key, required this.child});
+/// The small grab bar at the top of a sheet that can be dragged away.
+class RfSheetHandle extends StatelessWidget {
+  const RfSheetHandle({super.key});
 
   @override
-  Widget build(BuildContext context) {
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(RfRadius.lg),
-      child: BackdropFilter(
-        filter: ImageFilter.blur(sigmaX: RfGlass.blurStandard, sigmaY: RfGlass.blurStandard),
-        child: DecoratedBox(
-          decoration: RfGlass.decoration(radius: RfRadius.lg, tint: RfGlass.fillElevated(0.94)),
-          child: child,
+  Widget build(BuildContext context) => Center(
+        child: Container(
+          margin: const EdgeInsets.only(top: 8, bottom: 8),
+          width: 36,
+          height: 4,
+          decoration: BoxDecoration(
+            color: Colors.white.withValues(alpha: 0.24),
+            borderRadius: BorderRadius.circular(2),
+          ),
         ),
-      ),
-    );
-  }
+      );
 }

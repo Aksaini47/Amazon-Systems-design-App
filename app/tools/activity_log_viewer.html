@@ -48,6 +48,7 @@
   .chip.draft, .chip.incomplete { background: color-mix(in srgb, var(--warn) 18%, transparent); color: var(--warn); }
   .chip.problem { background: color-mix(in srgb, var(--bad) 18%, transparent); color: var(--bad); }
   .chip.edited { background: color-mix(in srgb, var(--info) 18%, transparent); color: var(--info); }
+  .chip.deleted { background: var(--chip); color: var(--muted); }
   .chip.mode { background: var(--chip); color: var(--ink); font-weight: 650; }
   .chip.link { cursor: pointer; font-family: var(--mono); }
   .chip.link:hover { color: var(--accent); }
@@ -158,31 +159,55 @@ const short = (t, max = 140) => { const x = String(t).replace(/\s+/g, ' ').trim(
 const qcName = q => !q ? '' : (QC_NAMES[q] || prettify(q));
 const qcSubName = s => !s ? '' : s.split('+').map(n => QC_SUB[n] || prettify(n)).join(', ');
 const AUTO_REASON = { setting_off: 'auto-save is switched off', order_id_invalid: 'the Order ID is not complete', awb_missing: 'the AWB was not read yet',
-  awb_needs_review: 'the AWB needs checking', awb_not_12_digits: 'the AWB is too short', order_id_conflict: 'barcode and text gave different Order IDs', duplicate: 'this Order ID is already saved' };
+  awb_needs_review: 'the AWB needs checking', awb_not_12_digits: 'the AWB is too short', order_id_conflict: 'two different Order IDs were read', duplicate: 'this Order ID or AWB is already saved',
+  after_rescan: 'the label was scanned again', remarks_typed: 'there are remarks', field_in_use: 'a field was being typed in',
+  orders_loading: 'the saved orders were still being read', orders_unknown: 'the saved orders could not be read' };
 
 function describe(e) {
   const x = e.extra, I = (label, o = {}) => ({ label, detail: o.detail || null, severity: o.severity || 'info', minor: !!o.minor });
   const err = x.error ? short(x.error) : null;
   switch (e.event) {
     case 'app_open': return I('App opened');
+    case 'app_error': return I('The app had an error', { detail: [err, x.at].filter(Boolean).join(' · '), severity: 'error' });
     case 'camera_ready': return I('Camera ready', { detail: millis(x.init_ms) ? `started in ${millis(x.init_ms)}` : null, minor: true });
     case 'camera_init_failed': return I('Camera could not start', { detail: err, severity: 'error' });
     case 'camera_init_blocked': return I('Camera start skipped (already busy)', { minor: true });
     case 'camera_dispose_failed': return I('Camera did not close cleanly', { detail: err, severity: 'warning', minor: true });
+    case 'camera_error': return I('Camera reported an error', { detail: err, severity: 'warning' });
+    case 'camera_plugin_healed': return I('Stuck camera was reset', { minor: true });
     case 'dnd_engage': return I(x.granted === 'false' ? 'Do Not Disturb not allowed' : 'Do Not Disturb on', { minor: true });
     case 'dnd_prompt_skipped': return I('Do Not Disturb prompt skipped', { minor: true });
+    case 'dnd_restored': return I('Do Not Disturb switched back', { minor: true });
     case 'video_start': return I('Recording started');
-    case 'video_stop': { const d = duration(x.duration_sec); return I('Recording stopped', { detail: d ? `length ${d}` : null }); }
+    case 'video_start_ok': return I('Camera is recording', { minor: true });
+    case 'record_start_failed': return I('Recording did not start', { detail: err, severity: 'error' });
+    case 'recording_interrupted': { const g = duration(x.seconds); return I('App was left while recording', { detail: g ? `${g} missing in the video` : null, severity: 'warning' }); }
+    case 'video_stop_timeout': return I('Camera did not stop in time', { severity: 'error' });
+    case 'video_abandoned': return x.kept === 'false' ? I('Left before saving - video not kept', { severity: 'error' }) : I('Left before saving - video kept in Drafts', { severity: 'warning' });
+    case 'video_discarded': return I(x.reason === 'too_short' ? 'Too short - not kept' : 'Recording discarded');
+    case 'draft_deleted': return I('Draft deleted', { severity: 'warning' });
+    case 'order_deleted': return I('Order deleted', { severity: 'warning' });
+    case 'video_stop': { const d = duration(x.duration_sec), self = x.by === 'camera';
+      return I(self ? 'Recording ended by itself' : 'Recording stopped', { detail: d ? `length ${d}` : null, severity: self ? 'error' : 'info' }); }
     case 'video_stop_failed': return I('Recording could not be stopped cleanly', { detail: err, severity: 'error' });
     case 'draft_saved': { const s = megabytes(x.size), salv = x.salvaged === 'true';
       return I(salv ? 'Video recovered and kept as a draft' : 'Video kept safely as a draft', { detail: s || null, severity: salv ? 'warning' : 'info' }); }
-    case 'draft_retained': return I('Cancelled - video kept in Drafts', { severity: 'warning' });
+    case 'draft_retained': return I('Not finished - kept in Drafts', { severity: 'warning' });
     case 'draft_promoted': return I('Draft saved as an order', { severity: 'success' });
     case 'capture_reset': return I('Ready for the next recording', { minor: true });
     case 'qc_verdict': { const main = qcName(e.qc), sub = x.qc_sub_label || qcSubName(e.qcSub);
       return I(main ? `QC reason: ${main}` : 'QC reason chosen', { detail: sub || null }); }
     case 'photo_saved': return I(`Photo taken - ${photoName(x.type)}`);
-    case 'photo_failed': return I(`Photo failed - ${photoName(x.type)}`, { detail: err, severity: 'error' });
+    case 'photo_failed':
+      if (x.where === 'save') return I(`Photo left in Drafts - ${photoName(x.side || x.type)}`, { detail: 'it could not be moved to the order', severity: 'error' });
+      return I(`Photo failed - ${photoName(x.type || x.side)}`, { detail: err, severity: 'error' });
+    case 'photo_changed': {
+      const side = photoName(x.side), action = x.action || '';
+      if (action === 'retake') return I(`Retaking photo - ${side}`);
+      if (action === 'retake_undone') return I(`Photo from before kept - ${side}`);
+      if (action.startsWith('moved to ')) return I('Photo moved', { detail: `${side} → ${photoName(action.slice(9))}` });
+      return I(`Photo ${action || 'changed'} - ${side}`, { severity: action === 'removed' ? 'warning' : 'info' });
+    }
     case 'label_popup_open': return I('Label screen opened', { detail: x.barcode_mode === 'false' ? 'text (OCR) scanner' : 'barcode scanner', minor: true });
     case 'barcode_scanner_first_detection': return I('First barcode read', { detail: millis(x.ms_since_open) ? `after ${millis(x.ms_since_open)}` : null, minor: true });
     case 'barcode_scanner_stuck': return I('Barcode camera was not starting', { severity: 'warning' });
@@ -193,9 +218,15 @@ function describe(e) {
     case 'shipment_saved': return I('Order saved', { severity: 'success' });
     case 'shipment_save_failed': return I('Order could not be saved', { detail: err, severity: 'error' });
     case 'meta_written': return I('Order details file written', { minor: true });
+    case 'meta_failed': return I('Order details not written', { detail: 'video and photos are safe', severity: 'error' });
     case 'order_metadata_updated': { const prev = x.previousId;
       return I('Order edited', { detail: prev && prev !== e.orderId ? `Order ID changed from ${prev}` : null }); }
-    case 'orphan_sweep': return I('Recordings recovered after a crash', { detail: `${x.recovered || '0'} recovered`, severity: 'warning' });
+    case 'orphan_sweep': {
+      const n = x.recovered || '0';
+      if (x.failed) return I('A recording could not be recovered after a crash', { detail: `${x.failed} not copied, ${n} recovered`, severity: 'error' });
+      if (n === '0') return I('Old temporary copies cleaned up', { detail: x.cache_photos_dropped ? `photos: ${x.cache_photos_dropped}` : `duplicates: ${x.cache_duplicates_dropped || '0'}, old recoveries: ${x.old_recoveries_dropped || '0'}`, minor: true });
+      return I('Recordings recovered after a crash', { detail: `${n} recovered`, severity: 'warning' });
+    }
     case 'record_blocked_low_storage': return I('Recording blocked - storage is low', { detail: megabytes(x.free_bytes) ? `${megabytes(x.free_bytes)} free` : null, severity: 'error' });
     case 'record_autostop_low_storage': return I('Recording stopped - storage ran out', { detail: megabytes(x.free_bytes) ? `${megabytes(x.free_bytes)} free` : null, severity: 'error' });
     case 'record_start_blocked': { const why = { camera_not_ready: 'camera not ready', camera_transitioning: 'camera was switching' }[x.reason] || (x.reason ? x.reason.replace(/_/g, ' ') : null);
@@ -206,13 +237,17 @@ function describe(e) {
 }
 
 // ── Groups (same rules as groupActivityDay) ─────────────────────────────────
-const SESSION_EVENTS = new Set(['video_start','video_stop','video_stop_failed','draft_saved','draft_retained','qc_verdict','photo_saved','photo_failed',
-  'barcode_saved','shipment_saved','shipment_save_failed','draft_promoted','order_metadata_updated','record_blocked_low_storage','record_autostop_low_storage']);
-const EDIT_EVENTS = new Set(['order_metadata_updated', 'meta_written']);
+const EDIT_EVENTS = new Set(['order_metadata_updated', 'meta_written', 'meta_failed', 'photo_changed', 'order_deleted']);
+const SESSION_EVENTS = new Set(['video_start','video_stop','video_stop_failed','video_stop_timeout','video_abandoned','video_discarded',
+  'record_start_failed','recording_interrupted','draft_saved','draft_retained','qc_verdict','photo_saved','photo_failed','barcode_saved',
+  'shipment_saved','shipment_save_failed','draft_promoted','order_metadata_updated','record_blocked_low_storage','record_autostop_low_storage']);
+const CLOSING = new Set(['capture_reset', 'draft_retained', 'video_abandoned', 'video_discarded', 'record_start_failed']);
 const SAVED = new Set(['shipment_saved', 'draft_promoted']);
-const DRAFTISH = new Set(['draft_saved', 'draft_retained']);
-const FAILS = new Set(['shipment_save_failed', 'video_stop_failed', 'record_blocked_low_storage', 'record_autostop_low_storage']);
-const THREE_H = 3 * 3600 * 1000;
+const DELETED = new Set(['order_deleted', 'draft_deleted']);
+const DRAFTISH = new Set(['draft_saved', 'draft_retained', 'video_abandoned']);
+const FAILS = new Set(['shipment_save_failed', 'video_stop_failed', 'video_stop_timeout', 'record_start_failed',
+  'record_blocked_low_storage', 'record_autostop_low_storage', 'meta_failed']);
+const THREE_H = 3 * 3600 * 1000, TWO_MIN = 120 * 1000, TEN_MIN = 600 * 1000;
 
 function newGroup(isSystem, mode, orderId) { return { isSystem, mode: mode || null, orderId: orderId || null, events: [] }; }
 const gStart = g => g.events.length ? g.events[0].time : null;
@@ -220,56 +255,167 @@ const gEnd = g => g.events.length ? g.events[g.events.length - 1].time : null;
 const gLast = (g, pick) => { for (let i = g.events.length - 1; i >= 0; i--) { const v = pick(g.events[i]); if (v) return v; } return null; };
 const gHas = (g, set) => g.events.some(e => set.has(e.event));
 const gSession = g => { for (const e of g.events) if (e.session) return e.session; return null; };
+const editOnly = g => g.events.length > 0 && g.events.every(e => EDIT_EVENTS.has(e.event));
 function outcome(g) {
-  if (gHas(g, SAVED)) return 'saved';
-  if (gHas(g, FAILS)) return 'problem';
-  if (g.events.length && g.events.every(e => EDIT_EVENTS.has(e.event))) return 'edited';
+  // Saved and deleted undo each other: the later line wins.
+  for (let i = g.events.length - 1; i >= 0; i--) {
+    if (DELETED.has(g.events[i].event)) return 'deleted';
+    if (SAVED.has(g.events[i].event)) return 'saved';
+  }
+  if (gHas(g, FAILS) || g.events.some(e => e.event === 'video_abandoned' && e.extra.kept === 'false')) return 'problem';
+  if (editOnly(g)) return 'edited';
   if (gHas(g, DRAFTISH)) return 'draft';
   return 'incomplete';
 }
 const issues = g => g.events.filter(e => describe(e).severity === 'error').length;
+function problemText(g) {
+  const bad = g.events.map(describe).filter(i => i.severity === 'error');
+  if (!bad.length) return '';
+  const latest = bad[bad.length - 1].label;
+  return bad.length < 2 ? latest : `${latest} (+${bad.length - 1} more)`;
+}
+// Parcels handled: each Order ID once per PK / RT.
+const orderCount = groups => new Set(groups.filter(g => g.orderId && !editOnly(g)).map(g => `${g.mode} ${g.orderId}`)).size;
 const photos = g => g.events.filter(e => e.event === 'photo_saved').length;
 function videoLength(g) { for (let i = g.events.length - 1; i >= 0; i--) if (g.events[i].event === 'video_stop') return duration(g.events[i].extra.duration_sec); return ''; }
 const cmp = (a, b) => (a === null && b === null) ? 0 : a === null ? -1 : b === null ? 1 : a - b;
+function stampOf(name) {
+  const m = /(\d{4})-(\d{2})-(\d{2})_(\d{2})-(\d{2})-(\d{2})/.exec(name);
+  return m ? new Date(+m[1], +m[2]-1, +m[3], +m[4], +m[5], +m[6]) : null;
+}
 
 function groupDay(dayKey, events) {
-  const groups = [], system = newGroup(true);
+  let groups = [];
+  const system = newGroup(true);
   const open = { PK: null, RT: null }, pending = { PK: [], RT: [] };
   const mk = (mode, orderId) => { const g = newGroup(false, mode, orderId); groups.push(g); return g; };
+  const lastWhere = test => { for (let i = groups.length - 1; i >= 0; i--) if (test(groups[i])) return groups[i]; return null; };
+  // Only the camera start-up just before a session belongs to it.
+  const takePending = (g, m, at) => {
+    if (!m) return;
+    for (const p of pending[m]) {
+      const near = p.event !== 'capture_reset' && describe(p).severity !== 'error' && (!at || !p.time || at - p.time <= TWO_MIN);
+      (near ? g.events : system.events).push(p);
+    }
+    pending[m].length = 0;
+  };
+  // The details file is written just before the line that names the order (or
+  // its new name): fold that edit-only card back in.
+  const foldStubs = (target, within, at) => {
+    const stubs = groups.filter(g => g !== target && g.orderId === target.orderId && g.mode === target.mode && editOnly(g) &&
+      (!within || !at || !gEnd(g) || at - gEnd(g) <= within));
+    for (const stub of stubs) target.events.push(...stub.events);
+    groups = groups.filter(g => !stubs.includes(g));
+  };
+  // An order edited to another Order ID keeps its story.
+  const rename = (from, to, m) => {
+    const target = lastWhere(g => g.orderId === from && g.mode === m);
+    if (!target) return null;
+    target.orderId = to;
+    foldStubs(target);
+    return target;
+  };
+  // How long after the draft video `name` was written the line `e` saying so came, or null.
+  const sinceDraft = (e, name) => {
+    const made = e.event === 'draft_saved' || (e.event === 'video_abandoned' && e.extra.kept !== 'false');
+    const at = stampOf(name);
+    if (!made || e.extra.draft || !e.time || !at || name.includes('RECOVERED_')) return null;
+    const gap = e.time - at;
+    return gap >= -2000 && gap < 180 * 1000 ? gap : null;
+  };
+  // The session (no Order ID yet) that holds the draft video `name`.
+  const draftGroup = (name, m) => {
+    if (!name) return null;
+    const unnamed = groups.filter(g => !g.orderId && (!m || g.mode === m));
+    const named = unnamed.find(g => g.events.some(e => e.extra.draft === name));
+    if (named) return named;
+    let best = null, bestGap = null;
+    for (const g of unnamed) for (const e of g.events) {
+      const gap = sinceDraft(e, name);
+      if (gap !== null && (bestGap === null || gap < bestGap)) { best = g; bestGap = gap; }
+    }
+    return best;
+  };
+  // Back from the capture screen writes no line, so the take just left still looks
+  // open when the Gallery names an older draft: it must not keep that Order ID.
+  const separateOtherTake = (g, name, m) => {
+    if (!name || name.includes('RECOVERED_') || !stampOf(name)) return;
+    if (g.events.some(x => SAVED.has(x.event) || x.event === 'shipment_save_failed')) return;
+    const takes = g.events.filter(x => x.event === 'draft_saved');
+    if (!takes.length || takes.some(x => x.extra.draft === name || sinceDraft(x, name) !== null)) return;
+    let cut = -1;
+    g.events.forEach((x, i) => { if (!x.orderId && (x.event === 'draft_saved' || x.event === 'qc_verdict' || x.event.startsWith('photo_'))) cut = i; });
+    mk(m, null).events.push(...g.events.splice(0, cut + 1));
+  };
+
   for (const e of events) {
     const m = e.mode;
-    if (e.orderId) {
-      let g = m ? open[m] : null;
-      const canAdopt = g && !g.orderId && !EDIT_EVENTS.has(e.event) &&
-        (!gEnd(g) || !e.time || (e.time - gEnd(g)) <= THREE_H);
-      if (g && (canAdopt || g.orderId === e.orderId)) { g.orderId = e.orderId; }
-      else {
-        g = null;
-        for (let i = groups.length - 1; i >= 0; i--) if (groups[i].orderId === e.orderId && groups[i].mode === m) { g = groups[i]; break; }
-        if (!g) g = mk(m, e.orderId);
+    // A blocked auto-save carries what the scanner read, which may get corrected.
+    const id = e.event === 'auto_save_blocked' ? null : e.orderId;
+
+    if (e.event === 'app_open') {
+      open.PK = open.RT = null;
+      for (const k of ['PK', 'RT']) { system.events.push(...pending[k]); pending[k].length = 0; }
+    }
+
+    if (e.event === 'draft_deleted') {
+      const d = draftGroup(e.extra.draft, m);
+      (d ? d.events : system.events).push(e);
+    } else if (id) {
+      const prev = e.event === 'order_metadata_updated' ? e.extra.previousId : null;
+      let g = prev && prev !== id ? rename(prev, id, m) : null;
+      if (!g) {
+        const o = m ? open[m] : null;
+        // A promoted draft belongs to the card that recorded it.
+        const from = e.event === 'draft_promoted' ? draftGroup(e.extra.draft, m) : null;
+        const canAdopt = o && !o.orderId && (!from || from === o) && !EDIT_EVENTS.has(e.event) && (!e.session || e.session === gSession(o)) &&
+          (!gEnd(o) || !e.time || (e.time - gEnd(o)) <= THREE_H);
+        if (o && (canAdopt || o.orderId === id)) { o.orderId = id; foldStubs(o, TWO_MIN, e.time); g = o; }
+        else {
+          g = lastWhere(x => x.orderId === id && (!m || x.mode === m));
+          if (!g) { g = mk(m, id); if (m && !open[m] && !EDIT_EVENTS.has(e.event)) open[m] = g; }
+        }
       }
-      if (m && open[m] === null && g.events.length === 0) open[m] = g;
-      if (m) { g.events.push(...pending[m]); pending[m].length = 0; }
+      // An edit is not a session: waiting camera lines are not its own.
+      if (!EDIT_EVENTS.has(e.event)) takePending(g, m, e.time);
+      if (e.event === 'draft_promoted') separateOtherTake(g, e.extra.draft, m);
       g.events.push(e);
-      if (m && (e.event === 'shipment_saved' || e.event === 'draft_promoted' || e.event === 'shipment_save_failed')) open[m] = null;
+      if (e.event === 'draft_promoted') {
+        const d = draftGroup(e.extra.draft, m);
+        if (d) {
+          g.events.unshift(...d.events);
+          groups = groups.filter(x => x !== d);
+          if (m && open[m] === d) open[m] = null;
+        }
+      }
+      if (m && (CLOSING.has(e.event) || e.event === 'shipment_saved' || e.event === 'draft_promoted' || e.event === 'shipment_save_failed')) open[m] = null;
     } else if (!m) {
       system.events.push(e);
     } else {
       let g = open[m];
       if (e.event === 'video_start') {
-        g = mk(m, null); open[m] = g; g.events.push(...pending[m]); pending[m].length = 0; g.events.push(e);
+        // Packing photos come before the video: the take is theirs.
+        const afterPhotos = g && !g.orderId && g.events.some(x => x.event.startsWith('photo_')) &&
+          g.events.every(x => x.event.startsWith('photo_') || !SESSION_EVENTS.has(x.event)) &&
+          (!gEnd(g) || !e.time || (e.time - gEnd(g)) <= TEN_MIN);
+        if (!afterPhotos) g = open[m] = mk(m, null);
+        takePending(g, m, e.time);
+        g.events.push(e);
       } else if (g) {
         g.events.push(e);
-        if (e.event === 'capture_reset' || e.event === 'draft_retained') open[m] = null;
       } else if (SESSION_EVENTS.has(e.event)) {
-        g = mk(m, null); g.events.push(e); open[m] = g;
+        g = open[m] = mk(m, null);
+        takePending(g, m, e.time);
+        g.events.push(e);
       } else pending[m].push(e);
+      if (g && CLOSING.has(e.event)) open[m] = null;
     }
   }
   for (const k of ['PK', 'RT']) system.events.push(...pending[k]);
   const real = [];
   for (const g of groups) {
-    if (!g.orderId && !g.events.some(e => SESSION_EVENTS.has(e.event))) system.events.push(...g.events); else real.push(g);
+    if (!g.orderId && (!g.events.some(e => SESSION_EVENTS.has(e.event)) || g.events.some(e => e.event === 'video_discarded'))) system.events.push(...g.events);
+    else real.push(g);
   }
   system.events.sort((a, b) => cmp(a.time, b.time));
   real.sort((a, b) => cmp(gStart(b), gStart(a)));
@@ -348,14 +494,15 @@ function visibleDays() {
   const out = [];
   for (const d of DAYS) {
     const groups = d.groups.filter(g => passes(g, filter) && matches(g, query));
-    const sys = filter === 'all' && d.system && matches(d.system, query) ? d.system : null;
+    const app = d.system;
+    const sys = app && (filter === 'all' || (filter === 'problems' && issues(app) > 0)) && matches(app, query) ? app : null;
     if (groups.length || sys) out.push({ dayKey: d.dayKey, groups, system: sys });
   }
   return out;
 }
 
 // ── Render ──────────────────────────────────────────────────────────────────
-const OUT_LABEL = { saved: 'Saved', draft: 'Draft', problem: 'Problem', edited: 'Edited', incomplete: 'Incomplete' };
+const OUT_LABEL = { saved: 'Saved', draft: 'Draft', problem: 'Problem', edited: 'Edited', incomplete: 'Incomplete', deleted: 'Deleted' };
 
 function cardHtml(g, di, gi) {
   const o = outcome(g), s = gSession(g), qc = qcName(gLast(g, e => e.qc)), sub = qcSubName(gLast(g, e => e.qcSub));
@@ -364,7 +511,7 @@ function cardHtml(g, di, gi) {
   const awb = gLast(g, e => e.awb); if (awb) bits.push(`AWB ${esc(awb)}`);
   const v = videoLength(g); if (v) bits.push(`video ${esc(v)}`);
   const p = photos(g); if (p) bits.push(`${p} photo${p > 1 ? 's' : ''}`);
-  const bad = issues(g); if (bad) bits.push(`<span style="color:var(--bad)">${bad} problem${bad > 1 ? 's' : ''}</span>`);
+  const bad = problemText(g); if (bad) bits.unshift(`<span style="color:var(--bad)">${esc(bad)}</span>`);
   return `<div class="card" data-d="${di}" data-g="${gi}">
     <div class="time">${hhmm(gStart(g))}</div>
     <div class="title">${g.orderId ? esc(g.orderId) : 'No Order ID yet'}</div>
@@ -376,13 +523,14 @@ function cardHtml(g, di, gi) {
 let SHOWN = [];
 function renderOrders() {
   SHOWN = visibleDays();
-  const total = SHOWN.reduce((n, d) => n + d.groups.length, 0);
+  const total = SHOWN.reduce((n, d) => n + orderCount(d.groups), 0);
   $('status').textContent = `${EVENTS.length} log lines · ${DAYS.length} days · ${total} orders shown`;
   if (!SHOWN.length) { $('out').innerHTML = '<p class="count">Nothing matches.</p>'; return; }
   let html = '';
   SHOWN.slice(0, dayLimit).forEach((d, di) => {
     const saved = d.groups.filter(g => outcome(g) === 'saved').length, prob = d.groups.filter(g => outcome(g) === 'problem' || issues(g) > 0).length;
-    html += `<div class="day"><h2>${esc(dayLabel(d.dayKey))}</h2><span class="sub">${d.groups.length} orders · ${saved} saved${prob ? ` · ${prob} with problems` : ''}</span></div>`;
+    const appBad = d.system ? issues(d.system) : 0;
+    html += `<div class="day"><h2>${esc(dayLabel(d.dayKey))}</h2><span class="sub">${orderCount(d.groups)} orders · ${saved} saved${prob ? ` · ${prob} with problems` : ''}${appBad ? ` · ${appBad} app problem${appBad > 1 ? 's' : ''}` : ''}</span></div>`;
     html += d.groups.map((g, gi) => cardHtml(g, di, gi)).join('');
     if (d.system) html += `<div class="card" data-d="${di}" data-g="sys"><div class="time">${hhmm(gStart(d.system))}</div><div class="title">App and camera activity</div><div><span class="chip">${d.system.events.length} lines</span></div></div>`;
   });
@@ -403,8 +551,10 @@ function sessionList() {
     const start = times.length ? new Date(Math.min(...times)) : null, end = times.length ? new Date(Math.max(...times)) : null;
     // Orders of this session = per-day groups whose first session id matches.
     let orders = 0, saved = 0, prob = 0;
-    for (const d of DAYS) for (const g of d.groups) if ((gSession(g) || '(before sessions existed)') === id) {
-      orders++; if (outcome(g) === 'saved') saved++; if (outcome(g) === 'problem' || issues(g) > 0) prob++;
+    for (const d of DAYS) {
+      const mine = d.groups.filter(g => (gSession(g) || '(before sessions existed)') === id);
+      orders += orderCount(mine);
+      for (const g of mine) { if (outcome(g) === 'saved') saved++; if (outcome(g) === 'problem' || issues(g) > 0) prob++; }
     }
     return { id, start, end, lines: evs.length, orders, saved, prob };
   }).sort((a, b) => cmp(b.start, a.start));
@@ -436,14 +586,15 @@ function openSheet(g, dayKey) {
   h += `<h3>${g.isSystem ? 'App and camera activity' : (g.orderId || 'No Order ID yet')}</h3><div class="sub">${esc(dayLabel(dayKey))} · ${hhmmss(gStart(g))} – ${hhmmss(gEnd(g))}</div>`;
   if (!g.isSystem) {
     const awb = gLast(g, e => e.awb), qc = qcName(gLast(g, e => e.qc)), sub = qcSubName(gLast(g, e => e.qcSub));
-    h += `<div class="facts">${fact('Result', OUT_LABEL[o])}${g.mode ? fact('Mode', g.mode) : ''}${qc ? fact('QC reason', qc + (sub ? ` (${sub})` : '')) : ''}${awb ? fact('AWB', awb) : ''}
+    const bad = problemText(g);
+    h += `<div class="facts">${fact('Result', OUT_LABEL[o])}${bad ? fact('Problem', bad) : ''}${g.mode ? fact('Mode', g.mode) : ''}${qc ? fact('QC reason', qc + (sub ? ` (${sub})` : '')) : ''}${awb ? fact('AWB', awb) : ''}
       ${videoLength(g) ? fact('Video', videoLength(g)) : ''}${photos(g) ? fact('Photos', photos(g)) : ''}${s ? fact('App session', s) : ''}</div>`;
   }
-  h += `<h4 class="sub" style="letter-spacing:.1em">WHAT HAPPENED</h4>`;
+  h += `<h4 class="sub">What happened</h4>`;
   h += steps.map(e => { const i = describe(e);
     return `<div class="step"><div class="time">${hhmmss(e.time)}</div><div class="dot ${i.severity}"></div><div>${esc(i.label)}${i.detail ? `<div class="d">${esc(i.detail)}</div>` : ''}</div></div>`; }).join('');
   if (hidden > 0) h += `<p><button class="ghost" id="tech">${techSteps ? 'Hide' : 'Show'} ${hidden} technical steps</button></p>`;
-  h += `<h4 class="sub" style="letter-spacing:.1em">TECHNICAL DETAILS · ${g.events.length} LOG LINES</h4><pre id="rawlines">${esc(g.events.map(e => e.raw).join('\n'))}</pre>
+  h += `<h4 class="sub">Technical details · ${g.events.length} log lines</h4><pre id="rawlines">${esc(g.events.map(e => e.raw).join('\n'))}</pre>
     <button class="ghost" id="copyraw">Copy lines</button>`;
   $('sheet').innerHTML = h; $('modal').classList.add('show');
   $('close').onclick = closeSheet;
@@ -476,7 +627,7 @@ $('out').onclick = e => {
   const d = SHOWN[+card.dataset.d]; if (!d) return;
   openSheet(card.dataset.g === 'sys' ? d.system : d.groups[+card.dataset.g], d.dayKey);
 };
-window.__rfViewer = { parseLine, describe, groupDay, outcome, load };  // for the test script
+window.__rfViewer = { parseLine, describe, groupDay, outcome, problemText, orderCount, load };  // for the test script
 </script>
 </body>
 </html>

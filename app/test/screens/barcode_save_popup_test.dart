@@ -6,6 +6,8 @@ import 'package:repairfully_camera/theme/rf_theme.dart';
 import 'package:repairfully_camera/widgets/rf_button.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../support/fake_platforms.dart';
+
 /// The popup's SAVE gate: an RT save needs a valid Order ID AND an AWB of at
 /// least 12 digits, no maximum (a faded return label once got an AWB two
 /// characters short saved); PK keeps
@@ -15,7 +17,10 @@ import 'package:shared_preferences/shared_preferences.dart';
 void main() {
   const orderId = '40712345671234567'; // typed as digits → 407-1234567-1234567
 
-  setUp(() => SharedPreferences.setMockInitialValues({}));
+  setUp(() {
+    SharedPreferences.setMockInitialValues({});
+    FakePhone.withoutCamera();
+  });
 
   Future<void> open(WidgetTester tester, CaptureMode mode) async {
     tester.view.physicalSize = const Size(1080, 2340);
@@ -26,18 +31,30 @@ void main() {
       // TEXT mode: the barcode reader's plugin does not exist in a test.
       home: BarcodeSavePopup(mode: mode, startInBarcodeMode: false),
     ));
-    await tester.pump(const Duration(milliseconds: 100));
+    // The app gives the camera before this one a moment to close, and only then
+    // finds out that there is none here.
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.pump();
   }
 
   Finder orderField() => find.byType(TextField).at(0);
   Finder awbField() => find.byType(TextField).at(1);
 
   bool saveEnabled(WidgetTester tester) =>
-      tester.widget<RfButton>(find.widgetWithText(RfButton, 'SAVE')).onPressed != null;
+      tester.widget<RfButton>(find.widgetWithText(RfButton, 'Save')).onPressed != null;
 
   Future<void> type(WidgetTester tester, Finder field, String text) async {
     await tester.enterText(field, text);
     await tester.pump();
+  }
+
+  /// Lets a tapped SAVE close the popup: it waits up to 3 s for the names of
+  /// the saved orders (they never come here, there is no storage), then takes a
+  /// few frames.
+  Future<void> closed(WidgetTester tester) async {
+    for (var i = 0; i < 10; i++) {
+      await tester.pump(const Duration(milliseconds: 500));
+    }
   }
 
   /// Moves focus out of whichever field is being typed in.
@@ -54,7 +71,7 @@ void main() {
       await type(tester, orderField(), orderId);
       expect(tester.widget<TextField>(orderField()).controller!.text, '407-1234567-1234567');
       expect(saveEnabled(tester), isTrue);
-      expect(find.textContaining('AWB must be at least 12 digits'), findsNothing);
+      expect(find.textContaining('at least 12 needed'), findsNothing);
     });
 
     testWidgets('typing in the tracking ID brings the digit rule in; clearing it lifts it',
@@ -63,10 +80,10 @@ void main() {
       await type(tester, orderField(), orderId);
       await type(tester, awbField(), '12345');
       expect(saveEnabled(tester), isFalse);
-      expect(find.text('AWB must be at least 12 digits (5 entered)'), findsOneWidget);
+      expect(find.text('AWB: 5 digits, at least 12 needed.'), findsOneWidget);
       await type(tester, awbField(), '');
       expect(saveEnabled(tester), isTrue);
-      expect(find.textContaining('AWB must be at least 12 digits'), findsNothing);
+      expect(find.textContaining('at least 12 needed'), findsNothing);
     });
 
     testWidgets('an AWB under 12 digits blocks SAVE and says how many were entered', (tester) async {
@@ -75,11 +92,14 @@ void main() {
 
       await type(tester, awbField(), '1234567890'); // the incident: 2 digits short
       expect(saveEnabled(tester), isFalse);
-      expect(find.text('AWB must be at least 12 digits (10 entered)'), findsOneWidget);
+      expect(find.text('AWB: 10 digits, at least 12 needed.'), findsOneWidget);
 
       await type(tester, awbField(), '12345678901');
       expect(saveEnabled(tester), isFalse);
-      expect(find.text('AWB must be at least 12 digits (11 entered)'), findsOneWidget);
+      expect(find.textContaining('At least 12 digits needed'), findsNothing,
+          reason: 'no red text under a field that is still being typed in');
+      await leaveField(tester);
+      expect(find.text('At least 12 digits needed (11 now)'), findsOneWidget);
     });
 
     testWidgets('12 digits unlock SAVE; losing a digit locks it again', (tester) async {
@@ -88,7 +108,7 @@ void main() {
 
       await type(tester, awbField(), '123456789012');
       expect(saveEnabled(tester), isTrue);
-      expect(find.textContaining('AWB must be at least 12 digits'), findsNothing);
+      expect(find.textContaining('at least 12 needed'), findsNothing);
 
       await type(tester, awbField(), '12345678901');
       expect(saveEnabled(tester), isFalse);
@@ -99,7 +119,7 @@ void main() {
       await type(tester, awbField(), '123456789012');
       await type(tester, orderField(), '99912345671234567'); // prefix 999 is not Amazon's
       expect(saveEnabled(tester), isFalse);
-      expect(find.text('Invalid Order ID prefix'), findsOneWidget);
+      expect(find.text('No Order ID starts with 999'), findsOneWidget);
     });
 
     testWidgets('the AWB field keeps letters + digits in CAPITALS and drops the rest - once you leave it', (tester) async {
@@ -149,7 +169,6 @@ void main() {
       expect(saveEnabled(tester), isTrue);
       await type(tester, awbField(), 'ek 123456789 in');
       expect(saveEnabled(tester), isTrue);
-      expect(find.textContaining('Not a known format'), findsNothing);
     });
 
     testWidgets('SAVE hands back the tidy Order ID and AWB, whatever the fields showed', (tester) async {
@@ -174,9 +193,8 @@ void main() {
       await tester.pump(const Duration(seconds: 1));
       await type(tester, orderField(), '407 1234567 1234567');
       await type(tester, awbField(), 'ek 123456789 in');
-      await tester.tap(find.widgetWithText(RfButton, 'SAVE'));
-      await tester.pump(const Duration(milliseconds: 600));
-      await tester.pump(const Duration(milliseconds: 600));
+      await tester.tap(find.widgetWithText(RfButton, 'Save'));
+      await closed(tester);
       expect(result, isNotNull);
       expect(result!['orderId'], '407-1234567-1234567');
       expect(result!['awb'], 'EK123456789IN');
@@ -191,7 +209,8 @@ void main() {
       }
       await type(tester, awbField(), 'ABC12345');
       expect(saveEnabled(tester), isFalse);
-      expect(find.textContaining('Not a known format'), findsOneWidget);
+      await leaveField(tester);
+      expect(find.textContaining('12 or more digits, or an India Post'), findsOneWidget);
     });
 
     testWidgets('13, 14 and 20 digit AWBs save too - only a short one is blocked', (tester) async {
@@ -200,7 +219,7 @@ void main() {
       for (final awb in ['1234567890123', '12345678901234', '12345678901234567890']) {
         await type(tester, awbField(), awb);
         expect(saveEnabled(tester), isTrue, reason: '${awb.length} digits');
-        expect(find.textContaining('AWB must be at least 12 digits'), findsNothing);
+        expect(find.textContaining('at least 12 needed'), findsNothing);
       }
     });
   });
@@ -258,9 +277,8 @@ void main() {
       await tester.pump(const Duration(seconds: 1));
       await tester.pump(const Duration(seconds: 1));
       await type(tester, awbField(), '123456789012');
-      await tester.tap(find.widgetWithText(RfButton, 'SAVE'));
-      await tester.pump(const Duration(milliseconds: 600));
-      await tester.pump(const Duration(milliseconds: 600));
+      await tester.tap(find.widgetWithText(RfButton, 'Save'));
+      await closed(tester);
       expect(result, isNotNull, reason: 'the popup closed with a result');
       expect(result!['orderId'], '123456789012');
       expect(result!['awb'], '123456789012');
@@ -275,7 +293,7 @@ void main() {
       final remarksTop = tester.getTopLeft(remarks).dy;
       expect(remarksTop, greaterThan(awbBottom), reason: 'below the AWB field');
       expect(remarksTop - awbBottom, lessThan(80), reason: 'right under it, nothing between');
-      expect(find.text('Remarks (optional) — what is actually different?'), findsOneWidget);
+      expect(find.text('Remarks (optional)'), findsOneWidget);
     });
 
     testWidgets('the remarks box does not exist in PK', (tester) async {
@@ -337,9 +355,8 @@ void main() {
       await tester.pump(const Duration(seconds: 1));
       await type(tester, orderField(), orderId);
       await type(tester, find.byKey(const ValueKey('remarks_field')), '  screen is  a different\nmodel  ');
-      await tester.tap(find.widgetWithText(RfButton, 'SAVE'));
-      await tester.pump(const Duration(milliseconds: 600));
-      await tester.pump(const Duration(milliseconds: 600));
+      await tester.tap(find.widgetWithText(RfButton, 'Save'));
+      await closed(tester);
       expect(result, isNotNull);
       expect(result!['remarks'], 'screen is a different model');
     });
@@ -365,9 +382,8 @@ void main() {
       await tester.pump(const Duration(seconds: 1));
       await tester.pump(const Duration(seconds: 1));
       await type(tester, orderField(), orderId);
-      await tester.tap(find.widgetWithText(RfButton, 'SAVE'));
-      await tester.pump(const Duration(milliseconds: 600));
-      await tester.pump(const Duration(milliseconds: 600));
+      await tester.tap(find.widgetWithText(RfButton, 'Save'));
+      await closed(tester);
       expect(result, isNotNull);
       expect(result!.containsKey('remarks'), isFalse);
     });
@@ -378,7 +394,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 100));
       await type(tester, awbField(), '123456789012');
       expect(saveEnabled(tester), isFalse);
-      expect(find.text('Order ID *'), findsOneWidget);
+      expect(find.text('Order ID'), findsOneWidget);
       await type(tester, orderField(), orderId);
       expect(saveEnabled(tester), isTrue);
     });
@@ -402,7 +418,7 @@ void main() {
       await type(tester, orderField(), 'RF-2611040004');
       expect(tester.widget<TextField>(orderField()).controller!.text, 'RF-261104-0004');
       expect(saveEnabled(tester), isTrue, reason: 'no Amazon prefix gate for the website id');
-      expect(find.text('Invalid Order ID prefix'), findsNothing);
+      expect(find.textContaining('No Order ID starts with'), findsNothing);
     });
 
     testWidgets('a full id with an impossible date stays unsaveable and says why', (tester) async {
@@ -416,7 +432,7 @@ void main() {
       await open(tester, CaptureMode.pk);
       await type(tester, orderField(), '99912345671234567');
       expect(saveEnabled(tester), isFalse);
-      expect(find.text('Invalid Order ID prefix'), findsOneWidget);
+      expect(find.text('No Order ID starts with 999'), findsOneWidget);
       await type(tester, orderField(), '40712345671234567');
       expect(saveEnabled(tester), isTrue);
     });
@@ -431,7 +447,7 @@ void main() {
 
       await type(tester, awbField(), '12345678901234'); // a 14-digit carrier AWB
       expect(saveEnabled(tester), isTrue);
-      expect(find.textContaining('AWB must be at least 12 digits'), findsNothing);
+      expect(find.textContaining('at least 12 needed'), findsNothing);
     });
   });
 
@@ -452,25 +468,25 @@ void main() {
       await tester.pump(const Duration(milliseconds: 200));
     }
 
-    void expectOcr() {
-      expect(find.text('TEXT (OCR)'), findsOneWidget);
-      expect(find.text('SCAN'), findsOneWidget, reason: 'the OCR controls row is up');
+    Future<void> expectOcr(WidgetTester tester) async {
+      expect(find.text('Scan'), findsOneWidget, reason: 'the controls of the TEXT reader are up');
+      await tester.pump(const Duration(milliseconds: 400)); // its camera has failed by then
     }
 
     testWidgets('PK follows its own setting', (tester) async {
       await openWith(tester, CaptureMode.pk, {'default_scan_method_pk': 'text'});
-      expectOcr();
+      await expectOcr(tester);
     });
 
     testWidgets('RT follows its own setting', (tester) async {
       await openWith(tester, CaptureMode.rt, {'default_scan_method_rt': 'text'});
-      expectOcr();
+      await expectOcr(tester);
     });
 
     testWidgets('the earlier single setting still opens both modes on OCR', (tester) async {
       for (final mode in CaptureMode.values) {
         await openWith(tester, mode, {'default_scan_method': 'text'});
-        expectOcr();
+        await expectOcr(tester);
         await tester.pumpWidget(const SizedBox());
       }
     });
@@ -490,6 +506,11 @@ void main() {
       bool conflict = false,
       bool duplicate = false,
       bool graceOver = false,
+      bool fieldInUse = false,
+      bool remarksTyped = false,
+      bool askedToRescan = false,
+      bool ordersLoading = false,
+      bool ordersUnknown = false,
     }) =>
         labelAutoSaveBlocker(
           settingOn: settingOn,
@@ -502,7 +523,25 @@ void main() {
           conflict: conflict,
           duplicate: duplicate,
           graceOver: graceOver,
+          fieldInUse: fieldInUse,
+          remarksTyped: remarksTyped,
+          askedToRescan: askedToRescan,
+          ordersLoading: ordersLoading,
+          ordersUnknown: ordersUnknown,
         );
+
+    test('the operator goes first: in a field, with remarks or after a rescan it never saves by itself', () {
+      expect(rule(orderIdValid: true, awbEmpty: false, fieldInUse: true), 'field_in_use');
+      expect(rule(orderIdValid: true, awbEmpty: false, remarksTyped: true), 'remarks_typed');
+      expect(rule(orderIdValid: true, awbEmpty: false, askedToRescan: true), 'after_rescan');
+      expect(rule(awbIsId: true, awbEmpty: false, graceOver: true, fieldInUse: true), 'field_in_use',
+          reason: 'also when the wait for the second id runs out');
+    });
+
+    test('nothing is saved before it is known which orders exist', () {
+      expect(rule(rt: false, orderIdValid: true, awbEmpty: false, ordersLoading: true), 'orders_loading');
+      expect(rule(rt: false, orderIdValid: true, awbEmpty: false, ordersUnknown: true), 'orders_unknown');
+    });
 
     test('RT, AWB only: waits for the Order ID, then saves', () {
       expect(rule(awbIsId: true, awbEmpty: false), 'waiting_second_id');

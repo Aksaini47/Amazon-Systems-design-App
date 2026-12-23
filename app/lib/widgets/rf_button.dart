@@ -3,29 +3,28 @@ import 'package:flutter/services.dart';
 import '../theme/rf_colors.dart';
 import '../theme/rf_glass.dart';
 
-/// RepairFully Camera App buttons — tinted liquid-glass pills.
+/// RepairFully Camera App buttons — matte pills with a clear order of weight.
 ///
-/// **Visual language (2026-10-10 revamp, Sir):**
-///   - Fully-rounded pill ([RfRadius.pill]) on [RfGlassSurface]: a translucent
-///     tint with a top sheen, a thin gradient rim and a specular arc. No
-///     drop shadow, no backdrop blur (buttons also sit over a live camera).
-///   - 48dp minimum touch target (Material guideline + Mahika §IV)
-///   - FontWeight 600 labels, white on filled tints
-///   - Optional trailing chevron on full-width CTAs ([RfButton.trailingChevron])
+/// 2026-12-23 (Sir): black and grey buttons used the way modern desktop
+/// software uses them. Pick by ROLE, not by taste:
 ///
-/// **Press feedback (Mahika §V #1 — canonical pattern):**
-///   - `ScaleTransition` 1.0 → 0.95 over 200ms `Curves.easeOut`, reversing on
-///     tap-up / cancel, with a `HapticFeedback.selectionClick()` on release
-///   - The glass deepens (a little more tint, less sheen) while pressed
+/// | Variant               | Look             | Use                              |
+/// |-----------------------|------------------|----------------------------------|
+/// | [RfButton.primary]    | terracotta       | THE next step. One per screen.   |
+/// | [RfButton.strong]     | black            | a strong action beside it (SCAN) |
+/// | [RfButton.secondary]  | grey             | Cancel, Back, Close, Skip        |
+/// | [RfButton.ghost]      | no fill          | quiet extras inside a card       |
+/// | [RfButton.danger]     | red              | the confirm that destroys        |
 ///
-/// **Variants (semantic, not promotional):**
-///   - [RfButton.primary]   — terracotta glass (SAVE / SCAN / CONFIRM)
-///   - [RfButton.service]   — blue glass (ACCEPT / VIEW)
-///   - [RfButton.secondary] — clear glass (CANCEL / BACK / SKIP); an
-///     `accentColor` tints the rim, fill and label
-///   - [RfButton.danger]    — red glass (DELETE / FLAG)
+/// In a row the way out comes first (left), the action last (right).
 ///
-/// For chip-style toggles (zoom/aspect rows) use [RfChip], not RfButton.
+///   - 48 dp minimum touch area, also for the small sizes
+///   - 600 weight, sentence-case labels
+///   - Press: scale to 0.96 with a selection click
+///   - [busy]: spinner in place of the icon, taps ignored
+///
+/// For toggles (zoom, filters) use [RfChip], to switch between two views
+/// [RfSegments].
 class RfButton extends StatefulWidget {
   final String label;
   final IconData? icon;
@@ -33,13 +32,16 @@ class RfButton extends StatefulWidget {
   final RfButtonVariant variant;
   final RfButtonSize size;
   final bool fullWidth;
-  /// Tints text/icon/fill — honored only by [RfButtonVariant.secondary], for
-  /// the handful of spots that color-code an otherwise-neutral action (e.g.
-  /// rtAccent/pkAccent). Ignored by every other variant.
+
+  /// Colours only the ICON, for the few places that colour-code a neutral
+  /// action (PK / RT). The label stays white so it can be read.
   final Color? accentColor;
-  /// Left-aligned label with a `>` at the right end — the call-to-action look.
-  /// Only applies together with [fullWidth].
+
+  /// Left-aligned label with a `>` at the right end. Only with [fullWidth].
   final bool trailingChevron;
+
+  /// The action is running: shows a spinner and takes no taps.
+  final bool busy;
 
   const RfButton({
     super.key,
@@ -51,6 +53,7 @@ class RfButton extends StatefulWidget {
     this.fullWidth = false,
     this.accentColor,
     this.trailingChevron = false,
+    this.busy = false,
   });
 
   const RfButton.primary({
@@ -61,19 +64,21 @@ class RfButton extends StatefulWidget {
     this.size = RfButtonSize.medium,
     this.fullWidth = false,
     this.trailingChevron = false,
+    this.busy = false,
   })  : variant = RfButtonVariant.primary,
         accentColor = null;
 
-  const RfButton.service({
+  const RfButton.strong({
     super.key,
     required this.label,
     this.icon,
     this.onPressed,
     this.size = RfButtonSize.medium,
     this.fullWidth = false,
+    this.accentColor,
     this.trailingChevron = false,
-  })  : variant = RfButtonVariant.service,
-        accentColor = null;
+    this.busy = false,
+  }) : variant = RfButtonVariant.strong;
 
   const RfButton.secondary({
     super.key,
@@ -84,7 +89,20 @@ class RfButton extends StatefulWidget {
     this.fullWidth = false,
     this.accentColor,
     this.trailingChevron = false,
+    this.busy = false,
   }) : variant = RfButtonVariant.secondary;
+
+  const RfButton.ghost({
+    super.key,
+    required this.label,
+    this.icon,
+    this.onPressed,
+    this.size = RfButtonSize.medium,
+    this.fullWidth = false,
+    this.accentColor,
+    this.trailingChevron = false,
+    this.busy = false,
+  }) : variant = RfButtonVariant.ghost;
 
   const RfButton.danger({
     super.key,
@@ -94,6 +112,7 @@ class RfButton extends StatefulWidget {
     this.size = RfButtonSize.medium,
     this.fullWidth = false,
     this.trailingChevron = false,
+    this.busy = false,
   })  : variant = RfButtonVariant.danger,
         accentColor = null;
 
@@ -101,41 +120,13 @@ class RfButton extends StatefulWidget {
   State<RfButton> createState() => _RfButtonState();
 }
 
-enum RfButtonVariant { primary, service, secondary, danger }
+enum RfButtonVariant { primary, strong, secondary, ghost, danger }
 
 enum RfButtonSize { small, medium, large }
 
-class _RfButtonState extends State<RfButton> with SingleTickerProviderStateMixin {
-  late final AnimationController _ctrl;
-  late final Animation<double> _scale;
-  bool _hover = false;  // tracks tap-down for the glass deepen
-
+class _RfButtonState extends State<RfButton> with _RfPress {
   @override
-  void initState() {
-    super.initState();
-    _ctrl = AnimationController(vsync: this, duration: RfDuration.press);
-    // 1.0 → 0.95 on press, matching Mahika §V #1 spec.
-    _scale = Tween<double>(begin: 1.0, end: 0.95)
-        .animate(CurvedAnimation(parent: _ctrl, curve: Curves.easeOut));
-  }
-
-  @override
-  void dispose() {
-    _ctrl.dispose();
-    super.dispose();
-  }
-
-  void _down() {
-    if (widget.onPressed == null) return;
-    _ctrl.forward();
-    setState(() => _hover = true);
-  }
-
-  void _up() {
-    if (widget.onPressed == null) return;
-    _ctrl.reverse();
-    setState(() => _hover = false);
-  }
+  VoidCallback? get _action => widget.busy ? null : widget.onPressed;
 
   ({double h, double padH, double font, double iconSize}) _dims() {
     switch (widget.size) {
@@ -148,19 +139,23 @@ class _RfButtonState extends State<RfButton> with SingleTickerProviderStateMixin
     }
   }
 
-  ({Color tint, double strength, Color text}) _style() {
+  ({Color tint, double strength, Color text, Color? border}) _style() {
     switch (widget.variant) {
       case RfButtonVariant.primary:
-        return (tint: RfColors.action, strength: 0.72, text: Colors.white);
-      case RfButtonVariant.service:
-        return (tint: RfColors.info, strength: 0.60, text: Colors.white);
+        return (tint: RfColors.actionFill, strength: 1, text: Colors.white, border: null);
+      case RfButtonVariant.strong:
+        return (tint: RfColors.ink, strength: 1, text: RfColors.textPrimary, border: const Color(0x2EFFFFFF));
       case RfButtonVariant.secondary:
-        final accent = widget.accentColor;
-        return accent != null
-            ? (tint: accent, strength: 0.16, text: accent)
-            : (tint: Colors.white, strength: 0.08, text: RfColors.textPrimary);
+        return (tint: RfColors.grey, strength: 1, text: RfColors.textPrimary, border: const Color(0x14FFFFFF));
+      case RfButtonVariant.ghost:
+        return (
+          tint: Colors.white,
+          strength: _pressed ? 0.08 : 0,
+          text: RfColors.textSecondary,
+          border: Colors.transparent,
+        );
       case RfButtonVariant.danger:
-        return (tint: RfColors.error, strength: 0.66, text: Colors.white);
+        return (tint: RfColors.dangerFill, strength: 1, text: Colors.white, border: null);
     }
   }
 
@@ -168,7 +163,7 @@ class _RfButtonState extends State<RfButton> with SingleTickerProviderStateMixin
   Widget build(BuildContext context) {
     final dims = _dims();
     final style = _style();
-    final disabled = widget.onPressed == null;
+    final disabled = _action == null;
     final cta = widget.trailingChevron && widget.fullWidth;
 
     final label = widget.label.isEmpty
@@ -186,18 +181,29 @@ class _RfButtonState extends State<RfButton> with SingleTickerProviderStateMixin
             ),
           );
 
+    final leading = widget.busy
+        ? SizedBox(
+            width: dims.iconSize,
+            height: dims.iconSize,
+            child: CircularProgressIndicator(strokeWidth: 2, color: style.text),
+          )
+        : widget.icon != null
+            ? Icon(widget.icon, size: dims.iconSize, color: widget.accentColor ?? style.text)
+            : null;
+
     final body = RfGlassSurface(
       tint: style.tint,
       strength: style.strength,
-      pressed: _hover,
+      borderColor: style.border,
+      pressed: _pressed,
       height: dims.h,
       padding: EdgeInsets.symmetric(horizontal: dims.padH),
       child: Row(
         mainAxisSize: widget.fullWidth ? MainAxisSize.max : MainAxisSize.min,
         mainAxisAlignment: cta ? MainAxisAlignment.start : MainAxisAlignment.center,
         children: [
-          if (widget.icon != null) ...[
-            Icon(widget.icon, size: dims.iconSize, color: style.text),
+          if (leading != null) ...[
+            leading,
             SizedBox(width: widget.label.isEmpty ? 0 : 8),
           ],
           if (label != null) cta ? Expanded(child: label) : Flexible(child: label),
@@ -206,43 +212,26 @@ class _RfButtonState extends State<RfButton> with SingleTickerProviderStateMixin
       ),
     );
 
-    final visual = Opacity(opacity: disabled ? 0.5 : 1, child: body);
+    // A running action keeps its full colour: it is working, not unavailable.
+    final visual = Opacity(opacity: disabled && !widget.busy ? 0.45 : 1, child: body);
 
-    final scaled = ScaleTransition(scale: _scale, child: visual);
-
-    // Enforce 48x48 minimum hit region without enlarging the visual.
-    final hitPad = (dims.h < RfButtonHeight.standard)
-        ? (RfButtonHeight.standard - dims.h) / 2
-        : 0.0;
-
-    return GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onTapDown: disabled ? null : (_) => _down(),
-      onTapUp: disabled ? null : (_) => _up(),
-      onTapCancel: disabled ? null : _up,
-      onTap: disabled
-          ? null
-          : () {
-              HapticFeedback.selectionClick();
-              widget.onPressed!();
-            },
-      child: Padding(
-        padding: EdgeInsets.symmetric(vertical: hitPad),
-        child: widget.fullWidth ? SizedBox(width: double.infinity, child: scaled) : scaled,
-      ),
+    return _pressable(
+      minHeight: dims.h,
+      child: widget.fullWidth ? SizedBox(width: double.infinity, child: visual) : visual,
     );
   }
 }
 
-/// Compact toggle chip — for zoom + aspect rows in camera UI. A glass pill:
-/// inactive is clear glass, active is a light (warm-white) glass with dark
-/// text so the selected option stays unmistakable. ScaleTransition press
-/// matches RfButton (consistent feel across the app).
+/// Compact toggle — zoom levels, filters, QC choices. Grey when off, warm
+/// white with dark text when on, so the chosen one cannot be missed. The pill
+/// is 36 dp high inside a 48 dp touch area: leave no extra vertical gap
+/// between rows of chips.
 class RfChip extends StatefulWidget {
   final String label;
   final bool active;
   final VoidCallback? onPressed;
   final double? minWidth;
+  final IconData? icon;
 
   const RfChip({
     super.key,
@@ -250,74 +239,134 @@ class RfChip extends StatefulWidget {
     required this.active,
     required this.onPressed,
     this.minWidth,
+    this.icon,
   });
 
   @override
   State<RfChip> createState() => _RfChipState();
 }
 
-class _RfChipState extends State<RfChip> with SingleTickerProviderStateMixin {
-  late final AnimationController _ctrl;
-  late final Animation<double> _scale;
+class _RfChipState extends State<RfChip> with _RfPress {
+  @override
+  VoidCallback? get _action => widget.onPressed;
 
   @override
-  void initState() {
-    super.initState();
-    _ctrl = AnimationController(vsync: this, duration: RfDuration.press);
-    _scale = Tween<double>(begin: 1.0, end: 0.95)
-        .animate(CurvedAnimation(parent: _ctrl, curve: Curves.easeOut));
-  }
-
-  @override
-  void dispose() {
-    _ctrl.dispose();
-    super.dispose();
-  }
+  bool? get _selected => widget.active;
 
   @override
   Widget build(BuildContext context) {
-    final disabled = widget.onPressed == null;
     final active = widget.active;
+    final fg = active ? RfColors.ink : RfColors.textPrimary;
+    final text = Text(
+      widget.label,
+      textAlign: TextAlign.center,
+      style: TextStyle(color: fg, fontSize: 13, fontWeight: active ? FontWeight.w700 : FontWeight.w600),
+    );
 
     final visual = ConstrainedBox(
-      constraints: BoxConstraints(minWidth: widget.minWidth ?? 0, minHeight: 36),
+      constraints: BoxConstraints(minWidth: widget.minWidth ?? 0, minHeight: RfButtonHeight.chip),
       child: RfGlassSurface(
-        tint: active ? RfColors.textPrimary : Colors.white,
-        strength: active ? 0.90 : 0.08,
+        tint: active ? RfColors.textPrimary : RfColors.grey,
+        strength: 1,
+        borderColor: active ? Colors.transparent : const Color(0x14FFFFFF),
+        pressed: _pressed,
         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-        alignment: Alignment.center,
-        child: Text(
-          widget.label,
-          textAlign: TextAlign.center,
-          style: TextStyle(
-            color: active ? RfColors.bg : RfColors.textPrimary,
-            fontSize: 13,
-            fontWeight: active ? FontWeight.w700 : FontWeight.w600,
-          ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            if (widget.icon != null) ...[
+              Icon(widget.icon, size: 16, color: fg),
+              const SizedBox(width: 6),
+            ],
+            Flexible(child: text),
+          ],
         ),
       ),
     );
 
-    return GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onTapDown: disabled ? null : (_) => _ctrl.forward(),
-      onTapUp: disabled ? null : (_) => _ctrl.reverse(),
-      onTapCancel: disabled ? null : () => _ctrl.reverse(),
-      onTap: disabled
-          ? null
-          : () {
-              HapticFeedback.selectionClick();
-              widget.onPressed!();
-            },
-      child: ScaleTransition(scale: _scale, child: visual),
+    return _pressable(
+      minHeight: RfButtonHeight.chip,
+      child: Opacity(opacity: _action == null ? 0.45 : 1, child: visual),
     );
   }
 }
 
-/// Circular icon button — for AppBar close X, mic-mute toggle, etc. A round
-/// glass disc: dark-tinted by default so the white icon stays legible both on
-/// the grey canvas and over a bright live camera. ScaleTransition press
-/// matches RfButton.
+/// Switch between two (or three) views of the same thing: the chosen one is a
+/// white pill in a grey track, all of the same width.
+class RfSegments<T> extends StatelessWidget {
+  final List<({T value, String label, IconData? icon})> options;
+  final T selected;
+
+  /// Not called for the one that is chosen already.
+  final ValueChanged<T> onChanged;
+
+  const RfSegments({super.key, required this.options, required this.selected, required this.onChanged});
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      height: RfButtonHeight.standard,
+      decoration: BoxDecoration(
+        color: RfColors.card,
+        borderRadius: BorderRadius.circular(RfRadius.pill),
+        border: Border.all(color: RfColors.hairline),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [for (final o in options) Expanded(child: _segment(o))],
+      ),
+    );
+  }
+
+  Widget _segment(({T value, String label, IconData? icon}) option) {
+    final active = option.value == selected;
+    final color = active ? RfColors.ink : RfColors.textPrimary;
+    return Semantics(
+      container: true,
+      button: true,
+      selected: active,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: active
+            ? null
+            : () {
+                HapticFeedback.selectionClick();
+                onChanged(option.value);
+              },
+        child: AnimatedContainer(
+          duration: RfDuration.press,
+          margin: const EdgeInsets.all(3),
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: active ? RfColors.textPrimary : RfColors.textPrimary.withValues(alpha: 0),
+            borderRadius: BorderRadius.circular(RfRadius.pill),
+          ),
+          child: Row(mainAxisSize: MainAxisSize.min, children: [
+            if (option.icon != null) ...[
+              Icon(option.icon, size: 18, color: color),
+              const SizedBox(width: RfSpace.sm),
+            ],
+            Flexible(
+              child: Text(
+                option.label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: RfType.label.copyWith(color: color),
+              ),
+            ),
+          ]),
+        ),
+      ),
+    );
+  }
+}
+
+/// Round icon button. [size] is the visible disc; the touch area is never
+/// below 48 dp, so put these next to each other WITHOUT a spacer.
+///
+/// [onCamera]: smoky black disc that keeps a white icon readable over a live
+/// preview. Otherwise a quiet grey disc.
 class RfIconButton extends StatefulWidget {
   final IconData icon;
   final VoidCallback? onPressed;
@@ -325,6 +374,10 @@ class RfIconButton extends StatefulWidget {
   final Color? bgColor;
   final double size;
   final String? tooltip;
+  final bool onCamera;
+
+  /// Small count at the top right corner (0 = none).
+  final int badge;
 
   const RfIconButton({
     super.key,
@@ -332,73 +385,134 @@ class RfIconButton extends StatefulWidget {
     required this.onPressed,
     this.color,
     this.bgColor,
-    this.size = 44,
+    this.size = 40,
     this.tooltip,
+    this.onCamera = false,
+    this.badge = 0,
   });
 
   @override
   State<RfIconButton> createState() => _RfIconButtonState();
 }
 
-class _RfIconButtonState extends State<RfIconButton> with SingleTickerProviderStateMixin {
-  late final AnimationController _ctrl;
-  late final Animation<double> _scale;
-  bool _pressed = false;
-
+class _RfIconButtonState extends State<RfIconButton> with _RfPress {
   @override
-  void initState() {
-    super.initState();
-    _ctrl = AnimationController(vsync: this, duration: RfDuration.press);
-    _scale = Tween<double>(begin: 1.0, end: 0.92)
-        .animate(CurvedAnimation(parent: _ctrl, curve: Curves.easeOut));
-  }
-
-  @override
-  void dispose() {
-    _ctrl.dispose();
-    super.dispose();
-  }
+  VoidCallback? get _action => widget.onPressed;
 
   @override
   Widget build(BuildContext context) {
-    final disabled = widget.onPressed == null;
-    final base = widget.bgColor ?? Colors.black.withValues(alpha: 0.34);
+    final base = widget.bgColor ?? (widget.onCamera ? RfColors.smoke : RfColors.surface);
     final fg = widget.color ?? RfColors.textPrimary;
 
-    final visual = RfGlassSurface(
+    Widget visual = RfGlassSurface(
       tint: base.withValues(alpha: 1),
       strength: base.a,
+      borderColor: widget.onCamera ? const Color(0x33FFFFFF) : const Color(0x14FFFFFF),
       pressed: _pressed,
       width: widget.size,
       height: widget.size,
       alignment: Alignment.center,
-      child: Icon(widget.icon, size: widget.size * 0.5, color: fg.withAlpha(disabled ? 100 : 255)),
+      child: Icon(widget.icon, size: widget.size * 0.5, color: fg),
     );
+    if (widget.badge > 0) {
+      visual = Stack(
+        clipBehavior: Clip.none,
+        children: [
+          visual,
+          Positioned(
+            right: -3,
+            top: -3,
+            child: Container(
+              constraints: const BoxConstraints(minWidth: 18, minHeight: 18),
+              padding: const EdgeInsets.symmetric(horizontal: 5),
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                color: RfColors.actionFill,
+                borderRadius: BorderRadius.circular(RfRadius.pill),
+                border: Border.all(color: RfColors.bg, width: 1.5),
+              ),
+              child: Text(
+                widget.badge > 99 ? '99+' : '${widget.badge}',
+                textScaler: TextScaler.noScaling,
+                style: RfType.tag.copyWith(color: Colors.white, letterSpacing: 0),
+              ),
+            ),
+          ),
+        ],
+      );
+    }
 
     return Tooltip(
       message: widget.tooltip ?? '',
       preferBelow: false,
+      excludeFromSemantics: true,
+      child: _pressable(
+        minHeight: widget.size,
+        minWidth: widget.size,
+        label: widget.tooltip,
+        child: Opacity(opacity: _action == null ? 0.4 : 1, child: visual),
+      ),
+    );
+  }
+}
+
+/// Press behaviour shared by every control above: scale, haptic, 48 dp touch
+/// area and what TalkBack reads.
+mixin _RfPress<T extends StatefulWidget> on State<T> {
+  bool _pressed = false;
+
+  /// Null = disabled.
+  VoidCallback? get _action;
+
+  /// Non-null for a toggle.
+  bool? get _selected => null;
+
+  void _setPressed(bool v) {
+    if (_pressed != v && mounted) setState(() => _pressed = v);
+  }
+
+  @override
+  void didUpdateWidget(covariant T oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // Disabled under the finger (a save that starts on tap-down, a busy
+    // button): no tap-up arrives, so it used to stay pushed in.
+    if (_action == null) _pressed = false;
+  }
+
+  Widget _pressable({
+    required Widget child,
+    required double minHeight,
+    double minWidth = RfButtonHeight.standard,
+    String? label,
+  }) {
+    final enabled = _action != null;
+    double pad(double v) => v < RfButtonHeight.standard ? (RfButtonHeight.standard - v) / 2 : 0;
+    return Semantics(
+      container: true,
+      button: true,
+      enabled: enabled,
+      selected: _selected,
+      label: label,
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
-        onTapDown: disabled ? null : (_) {
-          setState(() => _pressed = true);
-          _ctrl.forward();
-        },
-        onTapUp: disabled ? null : (_) {
-          setState(() => _pressed = false);
-          _ctrl.reverse();
-        },
-        onTapCancel: disabled ? null : () {
-          setState(() => _pressed = false);
-          _ctrl.reverse();
-        },
-        onTap: disabled
-            ? null
-            : () {
+        onTapDown: enabled ? (_) => _setPressed(true) : null,
+        onTapUp: enabled ? (_) => _setPressed(false) : null,
+        onTapCancel: enabled ? () => _setPressed(false) : null,
+        onTap: enabled
+            ? () {
                 HapticFeedback.selectionClick();
-                widget.onPressed!();
-              },
-        child: ScaleTransition(scale: _scale, child: visual),
+                _action?.call();
+              }
+            : null,
+        child: Padding(
+          padding: EdgeInsets.symmetric(vertical: pad(minHeight), horizontal: pad(minWidth)),
+          child: AnimatedScale(
+            scale: _pressed ? 0.96 : 1,
+            duration: RfDuration.press,
+            curve: RfDuration.pressCurve,
+            child: child,
+          ),
+        ),
       ),
     );
   }

@@ -1,220 +1,202 @@
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:math' as math;
-import 'dart:ui' as ui;
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:image/image.dart' as img;
 import 'package:intl/intl.dart';
 import '../config/app_config.dart';
+import '../services/file_naming_service.dart';
+import 'safe_file.dart';
 
-enum CustomOrientation { portraitUp, portraitDown, landscapeRight, landscapeLeft }
-
+/// Everything done to an evidence photo's pixels. The heavy part (decoding and
+/// encoding a full-size JPEG takes a second or more) runs in a background
+/// isolate, so the camera preview and the buttons never freeze.
 class ImageProcessingUtils {
   /// Maximum dimension (long edge) for saved photos. Resizes down if larger.
   /// 1500px is the standard for Amazon listing photos and keeps files small
   /// without sacrificing visible detail.
   static const int maxOutputDimension = 1500;
 
-  /// Full pipeline: rotate → crop → resize → timestamp
+  /// Full pipeline: crop → resize → timestamp, written back over
+  /// [file] in one step (a crash in the middle leaves the photo as it was).
+  /// The file keeps its date: that is when the photo was taken, and drafts from
+  /// before the parcel tags are held together by it.
   static Future<File> processPhoto(
     File file, {
-    required CustomOrientation orientation,
     double? aspectRatio,
     bool addTimestamp = false,
+    DateTime? takenAt,
   }) async {
-    var result = file;
-
-    // Rotate based on physical device orientation
-    if (orientation != CustomOrientation.portraitUp) {
-      result = await rotatePhoto(result, orientation);
-    }
-
-    // Crop to aspect ratio if specified
-    if (aspectRatio != null) {
-      result = await cropToAspectRatio(result, aspectRatio);
-    }
-
-    // Resize to max 1500px (long edge) BEFORE watermark so the watermark
-    // size is calculated against the final resolution.
-    result = await resizeToMax(result, maxOutputDimension);
-
-    if (addTimestamp) {
-      result = await addTimestampWatermark(result, DateTime.now());
-    }
-
-    if (AppConfig.isDemo) {
-      result = await addDemoWatermark(result);
-    }
-
-    return result;
-  }
-
-  /// Rotate photo based on accelerometer-detected orientation
-  static Future<File> rotatePhoto(File file, CustomOrientation orientation) async {
-    final bytes = await file.readAsBytes();
-    var image = img.decodeImage(bytes);
-    if (image == null) return file;
-
-    switch (orientation) {
-      case CustomOrientation.landscapeRight:
-        image = img.copyRotate(image, angle: -90);
-        break;
-      case CustomOrientation.landscapeLeft:
-        image = img.copyRotate(image, angle: 90);
-        break;
-      case CustomOrientation.portraitDown:
-        image = img.copyRotate(image, angle: 180);
-        break;
-      case CustomOrientation.portraitUp:
-        break;
-    }
-
-    final encoded = img.encodeJpg(image, quality: 95);
-    await file.writeAsBytes(encoded);
-    return file;
-  }
-
-  /// Resize image so the longest edge is `maxDim` pixels (preserves aspect).
-  /// No-op if image is already smaller. Writes back to the same file as JPEG.
-  static Future<File> resizeToMax(File file, int maxDim) async {
-    final bytes = await file.readAsBytes();
-    var image = img.decodeImage(bytes);
-    if (image == null) return file;
-
-    final longest = image.width >= image.height ? image.width : image.height;
-    if (longest <= maxDim) return file;  // already small enough
-
-    if (image.width >= image.height) {
-      image = img.copyResize(image, width: maxDim, interpolation: img.Interpolation.average);
-    } else {
-      image = img.copyResize(image, height: maxDim, interpolation: img.Interpolation.average);
-    }
-
-    final encoded = img.encodeJpg(image, quality: 92);
-    await file.writeAsBytes(encoded);
-    return file;
-  }
-
-  /// Center-crop to target aspect ratio (width/height)
-  static Future<File> cropToAspectRatio(File file, double targetRatio) async {
-    final bytes = await file.readAsBytes();
-    var image = img.decodeImage(bytes);
-    if (image == null) return file;
-
-    final currentRatio = image.width / image.height;
-    int cropW, cropH, offsetX, offsetY;
-
-    if (currentRatio > targetRatio) {
-      // Image is wider — crop width
-      cropH = image.height;
-      cropW = (cropH * targetRatio).round();
-      offsetX = ((image.width - cropW) / 2).round();
-      offsetY = 0;
-    } else {
-      // Image is taller — crop height
-      cropW = image.width;
-      cropH = (cropW / targetRatio).round();
-      offsetX = 0;
-      offsetY = ((image.height - cropH) / 2).round();
-    }
-
-    image = img.copyCrop(image, x: offsetX, y: offsetY, width: cropW, height: cropH);
-    final encoded = img.encodeJpg(image, quality: 95);
-    await file.writeAsBytes(encoded);
-    return file;
-  }
-
-  /// Add a single-line date/time watermark at bottom-left of image, e.g.
-  /// "14/05/2026 10:30:45". Order ID is deliberately NOT printed here — it
-  /// comes from OCR on a shipping label, which can misread a faded label,
-  /// and a wrong ID burned into the evidence photo can't be corrected later
-  /// (no clean pre-watermark copy is kept). The date/time has no such risk,
-  /// so only it gets stamped onto the pixels; the order ID lives solely in
-  /// meta.json, where it's editable (see LocalStorageService.updateOrderMetadata).
-  static Future<File> addTimestampWatermark(File file, DateTime dt) async {
-    final bytes = await file.readAsBytes();
-    final codec = await ui.instantiateImageCodec(Uint8List.fromList(bytes));
-    final frame = await codec.getNextFrame();
-    final original = frame.image;
-
-    final recorder = ui.PictureRecorder();
-    final canvas = Canvas(recorder);
-    final size = Size(original.width.toDouble(), original.height.toDouble());
-
-    // Draw original image
-    canvas.drawImage(original, Offset.zero, Paint());
-
-    final text = DateFormat('dd/MM/yyyy HH:mm:ss').format(dt); // e.g. "14/05/2026 10:30:45"
-
-    final fontSize = size.height * 0.018;
-    final textStyle = TextStyle(
-      color: const Color.fromARGB(255, 12, 215, 19),
-      fontSize: fontSize,
-      fontWeight: FontWeight.bold,
-      fontFamily: 'monospace',
-      shadows: const [Shadow(offset: Offset(1, 1), blurRadius: 3)],
+    final date = await file.lastModified();
+    final bytes = await processedBytes(
+      file,
+      aspectRatio: aspectRatio,
+      addTimestamp: addTimestamp,
+      takenAt: takenAt,
     );
+    // Deleted meanwhile (retake): it must not come back.
+    if (!await file.exists()) return file;
+    await replaceFile(file.path, bytes);
+    try {
+      await file.setLastModified(date);
+    } catch (_) {/* some cards refuse it */}
+    return file;
+  }
 
-    final tp = TextPainter(text: TextSpan(text: text, style: textStyle), textDirection: ui.TextDirection.ltr);
-    tp.layout();
+  /// [processPhoto] without touching [file].
+  ///
+  /// The time burned in is when the photo was TAKEN: [takenAt], else the time
+  /// in the draft's file name, else the file's own time. It used to be the
+  /// moment of saving, which for a draft finished later was hours off.
+  static Future<Uint8List> processedBytes(
+    File file, {
+    double? aspectRatio,
+    bool addTimestamp = false,
+    DateTime? takenAt,
+  }) async {
+    final shotAt = takenAt ??
+        FileNamingService.stampOf(file.uri.pathSegments.last) ??
+        await file.lastModified();
+    var bytes = await _reshapeInBackground(
+      await file.readAsBytes(),
+      aspectRatio,
+    );
+    if (addTimestamp || AppConfig.isDemo) {
+      bytes = await _paintOver(bytes, (canvas, size) {
+        if (addTimestamp) _paintTimestamp(canvas, size, shotAt);
+        if (AppConfig.isDemo) _paintDemo(canvas, size);
+      });
+    }
+    return bytes;
+  }
 
-    final offset = Offset(size.width * 0.03, size.height * 0.92 - tp.height);
-    tp.paint(canvas, offset);
+  static Future<Uint8List> _reshapeInBackground(Uint8List bytes, double? aspectRatio) =>
+      Isolate.run(() => reshape(bytes, aspectRatio, maxOutputDimension));
 
-    final picture = recorder.endRecording();
-    final uiImage = await picture.toImage(original.width, original.height);
-    // Encode as JPEG to match .jpg file extension
-    final byteData = await uiImage.toByteData(format: ui.ImageByteFormat.png);
-    if (byteData != null) {
-      // Convert PNG bytes to JPEG using the image package
-      final pngBytes = byteData.buffer.asUint8List();
-      final decodedImg = img.decodeImage(pngBytes);
-      if (decodedImg != null) {
-        final jpegBytes = img.encodeJpg(decodedImg, quality: 90);
-        await file.writeAsBytes(jpegBytes);
+  /// Centre-crop to [aspectRatio] (width / height) and shrink to [maxDim] on
+  /// the long edge, in one decode and one encode (the decoder also turns the
+  /// photo upright). Returns [bytes] itself when there is nothing to do.
+  @visibleForTesting
+  static Uint8List reshape(Uint8List bytes, double? aspectRatio, int maxDim) {
+    if (aspectRatio == null) {
+      // Header only: a photo that already has its final size is left alone.
+      final info = img.JpegDecoder().startDecode(bytes);
+      if (info != null && math.max(info.width, info.height) <= maxDim) return bytes;
+    }
+
+    // The camera only makes JPEGs.
+    var image = img.JpegDecoder().isValidFile(bytes) ? img.decodeJpg(bytes) : null;
+    if (image == null) return bytes;
+    var changed = false;
+
+    if (aspectRatio != null) {
+      var w = image.width;
+      var h = image.height;
+      if (w / h > aspectRatio) {
+        w = (h * aspectRatio).round();
       } else {
-        await file.writeAsBytes(pngBytes);
+        h = (w / aspectRatio).round();
+      }
+      if ((w - image.width).abs() > 1 || (h - image.height).abs() > 1) {
+        image = img.copyCrop(
+          image,
+          x: ((image.width - w) / 2).round(),
+          y: ((image.height - h) / 2).round(),
+          width: w,
+          height: h,
+        );
+        changed = true;
       }
     }
 
-    original.dispose();
-    uiImage.dispose();
-    return file;
+    if (math.max(image.width, image.height) > maxDim) {
+      final wide = image.width >= image.height;
+      image = img.copyResize(
+        image,
+        width: wide ? maxDim : null,
+        height: wide ? null : maxDim,
+        interpolation: img.Interpolation.average,
+      );
+      changed = true;
+    }
+
+    return changed ? img.encodeJpg(image, quality: 92) : bytes;
   }
 
-  /// Tiled, rotated "DEMO" watermark across the full frame — burned into
-  /// every evidence photo in the demo build so a file pulled straight off
-  /// the device (bypassing the app entirely) still can't be used for a real
-  /// SAFE-T claim. Deliberately tiled rather than one line/band: a single
-  /// band is trivially cropped out of a photo, a full tile is not.
-  ///
-  /// Kept as its own function rather than a bool param on
-  /// [addTimestampWatermark] — the two watermarks have unrelated rationales
-  /// (evidence integrity vs. demo licensing), and coupling them risked the
-  /// demo stamp silently inheriting the user-facing "Photo timestamp"
-  /// setting toggle. Called unconditionally from [processPhoto] when
-  /// [AppConfig.isDemo] is true, regardless of that setting.
-  static Future<File> addDemoWatermark(File file) async {
-    final bytes = await file.readAsBytes();
-    final codec = await ui.instantiateImageCodec(Uint8List.fromList(bytes));
-    final frame = await codec.getNextFrame();
-    final original = frame.image;
+  /// Draws on top of a photo and returns it as a JPEG again.
+  static Future<Uint8List> _paintOver(
+    Uint8List bytes,
+    void Function(Canvas canvas, Size size) paint,
+  ) async {
+    final codec = await ui.instantiateImageCodec(bytes);
+    final original = (await codec.getNextFrame()).image;
+    final width = original.width;
+    final height = original.height;
 
     final recorder = ui.PictureRecorder();
-    final canvas = Canvas(recorder);
-    final size = Size(original.width.toDouble(), original.height.toDouble());
+    final canvas = Canvas(recorder)..drawImage(original, Offset.zero, Paint());
+    paint(canvas, Size(width.toDouble(), height.toDouble()));
+    final picture = recorder.endRecording();
+    final painted = await picture.toImage(width, height);
+    final raw = await painted.toByteData();
+    original.dispose();
+    painted.dispose();
+    picture.dispose();
+    codec.dispose();
+    if (raw == null) return bytes;
+    return _encodeInBackground(raw.buffer.asUint8List(), width, height);
+  }
 
-    canvas.drawImage(original, Offset.zero, Paint());
+  static Future<Uint8List> _encodeInBackground(Uint8List rgba, int width, int height) =>
+      Isolate.run(() => img.encodeJpg(
+            img.Image.fromBytes(width: width, height: height, bytes: rgba.buffer, numChannels: 4),
+            quality: 90,
+          ));
 
-    const text = 'DEMO';
-    final textStyle = TextStyle(
-      color: Colors.white.withValues(alpha: 0.34),
-      fontSize: size.width * 0.11,
-      fontWeight: FontWeight.w800,
-      letterSpacing: 2,
-    );
+  /// A single-line date/time at the bottom-left, e.g. "14/05/2026 10:30:45".
+  /// Order ID is deliberately NOT printed here — it comes from OCR on a
+  /// shipping label, which can misread a faded label, and a wrong ID burned
+  /// into the evidence photo can't be corrected later (no clean pre-watermark
+  /// copy is kept). The date/time has no such risk, so only it gets stamped
+  /// onto the pixels; the order ID lives solely in meta.json, where it's
+  /// editable (see LocalStorageService.updateOrderMetadata).
+  static void _paintTimestamp(Canvas canvas, Size size, DateTime at) {
     final tp = TextPainter(
-      text: TextSpan(text: text, style: textStyle),
+      text: TextSpan(
+        text: DateFormat('dd/MM/yyyy HH:mm:ss').format(at),
+        style: TextStyle(
+          color: const Color.fromARGB(255, 12, 215, 19),
+          fontSize: size.height * 0.018,
+          fontWeight: FontWeight.bold,
+          fontFamily: 'monospace',
+          shadows: const [Shadow(offset: Offset(1, 1), blurRadius: 3)],
+        ),
+      ),
+      textDirection: ui.TextDirection.ltr,
+    )..layout();
+    tp.paint(canvas, Offset(size.width * 0.03, size.height * 0.92 - tp.height));
+    tp.dispose();
+  }
+
+  /// Tiled, rotated "DEMO" across the full frame — burned into every evidence
+  /// photo in the demo build so a file pulled straight off the device
+  /// (bypassing the app entirely) still can't be used for a real SAFE-T claim.
+  /// Deliberately tiled rather than one line/band: a single band is trivially
+  /// cropped out of a photo, a full tile is not. Independent of the
+  /// user-facing "Photo timestamp" setting.
+  static void _paintDemo(Canvas canvas, Size size) {
+    final tp = TextPainter(
+      text: TextSpan(
+        text: 'DEMO',
+        style: TextStyle(
+          color: Colors.white.withValues(alpha: 0.34),
+          fontSize: size.width * 0.11,
+          fontWeight: FontWeight.w800,
+          letterSpacing: 2,
+        ),
+      ),
       textDirection: ui.TextDirection.ltr,
     )..layout();
 
@@ -225,7 +207,6 @@ class ImageProcessingUtils {
     canvas.translate(size.width / 2, size.height / 2);
     canvas.rotate(-28 * math.pi / 180);
     canvas.translate(-size.width / 2, -size.height / 2);
-
     final stepX = tp.width * 1.8;
     final stepY = tp.height * 3.0;
     final overflow = size.width + size.height;
@@ -235,31 +216,6 @@ class ImageProcessingUtils {
       }
     }
     canvas.restore();
-
-    final picture = recorder.endRecording();
-    final uiImage = await picture.toImage(original.width, original.height);
-    final byteData = await uiImage.toByteData(format: ui.ImageByteFormat.png);
-    if (byteData != null) {
-      final pngBytes = byteData.buffer.asUint8List();
-      final decodedImg = img.decodeImage(pngBytes);
-      if (decodedImg != null) {
-        final jpegBytes = img.encodeJpg(decodedImg, quality: 90);
-        await file.writeAsBytes(jpegBytes);
-      } else {
-        await file.writeAsBytes(pngBytes);
-      }
-    }
-
-    original.dispose();
-    uiImage.dispose();
-    return file;
-  }
-
-  /// Detect orientation from accelerometer values
-  static CustomOrientation orientationFromAccelerometer(double x, double y, double z) {
-    if (z < -8.0) return CustomOrientation.portraitDown;
-    if (x > 5.0) return CustomOrientation.landscapeRight;
-    if (x < -5.0) return CustomOrientation.landscapeLeft;
-    return CustomOrientation.portraitUp;
+    tp.dispose();
   }
 }

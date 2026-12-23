@@ -28,6 +28,7 @@ void main() {
     ));
     await tester.tap(find.text('open'));
     await tester.pumpAndSettle();
+    await tester.pump(const Duration(milliseconds: 600)); // it does not answer before
     for (final label in labels) {
       await tester.tap(find.text(label));
       await tester.pumpAndSettle();
@@ -60,7 +61,7 @@ void main() {
   testWidgets('DIFFERENT asks a sub-reason, then the fraud confirm, then pops', (tester) async {
     final r = await showSheetAndTap(
       tester,
-      ['DIFFERENT', 'COUNTERFEIT / FAKE', 'Yes, Flag Fraud'],
+      ['DIFFERENT', 'COUNTERFEIT / FAKE', 'Yes, flag fraud'],
     );
     expect(r?.verdict, QCVerdict.different);
     expect(r?.subReasons, [QCSubReason.counterfeitItem]);
@@ -97,10 +98,55 @@ void main() {
   });
 
   testWidgets('Back from a sub-reason panel returns to the main verdicts', (tester) async {
-    final r = await showSheetAndTap(tester, ['DAMAGED', '← Back']);
+    final r = await showSheetAndTap(tester, ['DAMAGED', 'Back']);
     expect(r, isNull); // the sheet is still open
     expect(find.text('DAMAGED + DIFFERENT'), findsOneWidget);
     expect(find.text('HEAVILY DAMAGED'), findsNothing);
+  });
+
+  testWidgets('system Back inside a sub-reason panel goes back one step, not out', (tester) async {
+    await showSheetAndTap(tester, ['DAMAGED']);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.text('DAMAGED + DIFFERENT'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.text('DAMAGED + DIFFERENT'), findsNothing); // now it is closed
+  });
+
+  testWidgets('a double tap on DAMAGED does not also pick the sub-reason behind it', (tester) async {
+    await showSheetAndTap(tester, const []);
+    final spot = tester.getCenter(find.text('DAMAGED'));
+    await tester.tapAt(spot);
+    await tester.pump(const Duration(milliseconds: 90));
+    await tester.tapAt(spot);
+    await tester.pumpAndSettle();
+    expect(find.text('HEAVILY DAMAGED'), findsOneWidget); // still asking
+  });
+
+  testWidgets('does not answer while it slides in and for a moment after', (tester) async {
+    await showSheetAndTap(tester, []);
+    Navigator.pop(tester.element(find.text('QC verdict')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('open'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400)); // it stands still
+    for (final text in ['EMPTY BOX', 'DAMAGED', 'Cancel']) {
+      await tester.tap(find.text(text));
+      await tester.pump(const Duration(milliseconds: 20));
+    }
+    await tester.pumpAndSettle();
+    expect(find.text('QC verdict'), findsOneWidget);
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(find.text('QC verdict'), findsNothing);
+  });
+
+  testWidgets('leaving fraud unconfirmed keeps the sheet open', (tester) async {
+    final r = await showSheetAndTap(tester, ['DIFFERENT', 'DIFFERENT ITEM', 'Cancel']);
+    expect(r, isNull);
+    expect(find.text('COUNTERFEIT / FAKE'), findsOneWidget);
   });
 
   test('a sub-reason that belongs to another main reason is rejected', () {

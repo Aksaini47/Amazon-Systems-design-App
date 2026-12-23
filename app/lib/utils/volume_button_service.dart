@@ -25,7 +25,8 @@ class VolumeButtonService {
   Future<void> _handleMethodCall(MethodCall call) async {
     if (call.method == 'volume_button_pressed') {
       final event = call.arguments as int;
-      for (final listener in _listeners.values) {
+      // A copy: a press can open or close a screen, which adds or removes one.
+      for (final listener in _listeners.values.toList()) {
         listener(event);
       }
     }

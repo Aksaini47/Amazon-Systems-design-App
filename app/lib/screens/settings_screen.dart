@@ -1,22 +1,31 @@
-import 'package:flutter/foundation.dart';
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:camera/camera.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:package_info_plus/package_info_plus.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import '../screens/activity_log_screen.dart';
 import '../theme/rf_colors.dart';
 import '../theme/rf_glass.dart';
 import '../models/capture_session.dart';
 import '../services/camera_settings_service.dart';
+import '../services/dnd_service.dart';
 import '../services/local_storage_service.dart';
 import '../services/update_service.dart';
+import '../utils/draft_sessions.dart';
 import '../widgets/rf_button.dart';
+import '../widgets/rf_feedback.dart';
+import '../widgets/rf_logo.dart';
 import 'tour_dialog.dart';
 
 class SettingsScreen extends StatefulWidget {
-  const SettingsScreen({super.key});
+  /// Opens with "Storage & log" already unfolded (Home, when the storage
+  /// folder cannot be written).
+  final bool openStorage;
+
+  const SettingsScreen({super.key, this.openStorage = false});
 
   @override
   State<SettingsScreen> createState() => _SettingsScreenState();
@@ -34,13 +43,16 @@ class _ModePrefs {
   bool autoSave = true;
 }
 
-class _SettingsScreenState extends State<SettingsScreen> {
+class _SettingsScreenState extends State<SettingsScreen> with WidgetsBindingObserver {
   // Shared by both modes
   ResolutionPreset _resolution = ResolutionPreset.veryHigh;
   int _fps = 60;
   bool _sound = true;
   bool _timestampImage = false;
   bool _dndWhileRecording = true;
+
+  /// Whether Android lets the app switch Do Not Disturb on.
+  bool _dndAllowed = false;
 
   // Per mode - Packing (PK) and Returns (RT)
   final Map<CaptureMode, _ModePrefs> _mode = {
@@ -52,6 +64,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   // Storage path settings
   String _selectedStoragePath = CameraSettingsService.storageDefault;
+  bool _changingFolder = false;
+  bool _restoring = false;
 
   // Accordion state — one section open at a time; null = all collapsed, which
   // is how the page opens (a readable index of summaries).
@@ -61,11 +75,55 @@ class _SettingsScreenState extends State<SettingsScreen> {
   static const _packing = 'Packing (PK)';
   static const _returns = 'Returns (RT)';
   static const _storage = 'Storage & log';
+  static const _about = 'About & updates';
+
+  static const _rowLabel = TextStyle(color: RfColors.textPrimary, fontSize: 14, fontWeight: FontWeight.w600);
+  static const _rowHelp = TextStyle(color: RfColors.textSecondary, fontSize: 12, height: 1.35);
+  static const _rowPadding = EdgeInsets.symmetric(horizontal: RfSpace.lg);
 
   @override
   void initState() {
     super.initState();
+    if (widget.openStorage) _openSection = _storage;
+    WidgetsBinding.instance.addObserver(this);
     _loadCameraSettings();
+    // On its own: a slow answer from Android must not hold up the page.
+    unawaited(_checkDndAllowed());
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // Back from the phone's Do Not Disturb page.
+    if (state == AppLifecycleState.resumed) unawaited(_checkDndAllowed());
+  }
+
+  Future<void> _checkDndAllowed() async {
+    final allowed = await DndService.isPermissionGranted();
+    if (mounted && allowed != _dndAllowed) setState(() => _dndAllowed = allowed);
+  }
+
+  Future<void> _setDnd(bool on) async {
+    setState(() => _dndWhileRecording = on);
+    await CameraSettingsService.setDndWhileRecording(on);
+    if (!on) return;
+    // Turning it on is a fresh "yes": the first-recording question may be
+    // asked again if access is still missing then.
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove('dnd_prompt_skipped');
+    final allowed = await DndService.isPermissionGranted();
+    if (!mounted) return;
+    setState(() => _dndAllowed = allowed);
+    if (allowed) return;
+    final opened = await DndService.openSettings();
+    if (!opened && mounted) {
+      showRfSnack(context, 'Could not open the Do Not Disturb page of the phone.', tone: RfTone.error);
+    }
   }
 
   Future<void> _loadCameraSettings() async {
@@ -93,37 +151,116 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Future<void> _restoreDefaults() async {
-    await CameraSettingsService.restoreDefaults();
-    await _loadCameraSettings();
-    if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Settings restored to defaults')));
+    if (_restoring) return;
+    _restoring = true;
+    try {
+      final ok = await showRfConfirm(
+        context,
+        title: 'Restore defaults?',
+        message: 'All settings go back to how they were at the start. '
+            'Your storage folder and saved orders stay.',
+        confirmLabel: 'Restore',
+      );
+      if (!ok) return;
+      await CameraSettingsService.restoreDefaults();
+      await _loadCameraSettings();
+      if (mounted) showRfSnack(context, 'Settings restored', tone: RfTone.success);
+    } finally {
+      _restoring = false;
+    }
   }
+
+  Future<void> _pickFolder() => _folderChange(() => FilePicker.platform.getDirectoryPath());
+
+  Future<void> _useDefaultFolder() => _folderChange(() async => CameraSettingsService.storageDefault);
+
+  /// One folder change at a time; [choose] gives null when the operator backs
+  /// out.
+  Future<void> _folderChange(Future<String?> Function() choose) async {
+    if (_changingFolder) return;
+    _changingFolder = true;
+    try {
+      final path = await choose();
+      if (path != null && mounted) await _changeFolder(path);
+    } catch (e) {
+      debugPrint('Settings: storage folder not changed: $e');
+      if (mounted) showRfSnack(context, 'Could not change the folder. Please try again.', tone: RfTone.error);
+    } finally {
+      _changingFolder = false;
+    }
+  }
+
+  /// Stores [path] only when orders can really be written there, and says what
+  /// stays behind in the old folder.
+  Future<void> _changeFolder(String path) async {
+    final old = await CameraSettingsService.getStoragePath();
+    if (path == old) return;
+    // "/" is what the picker gives for a card or cloud folder it cannot read.
+    final usable = path.trim().isNotEmpty && path != '/' && await LocalStorageService().canWrite(path);
+    if (!mounted) return;
+    if (!usable) {
+      showRfSnack(context, 'Orders cannot be saved in that folder. Pick another one.', tone: RfTone.error);
+      return;
+    }
+
+    var orders = 0;
+    var drafts = 0;
+    try {
+      final storage = LocalStorageService();
+      orders = (await storage.listOrderKeys()).length;
+      drafts = groupDraftSessions(await storage.listDrafts()).length;
+    } catch (e) {
+      // An old folder that cannot be read must not stop the way out of it.
+      debugPrint('Settings: old folder not counted: $e');
+    }
+    if (!mounted) return;
+    if (orders + drafts > 0) {
+      final ok = await showRfConfirm(
+        context,
+        title: 'Change storage folder?',
+        message: '${_count(orders, 'order')} and ${_count(drafts, 'draft')} stay in the old folder '
+            'and will not show in the app.\n\nOld folder: $old',
+        confirmLabel: 'Change',
+      );
+      if (!ok) return;
+    }
+
+    await CameraSettingsService.setStoragePath(path);
+    LocalStorageService.clearCache();
+    if (!mounted) return;
+    setState(() => _selectedStoragePath = path);
+    showRfSnack(context, 'Storage folder changed', tone: RfTone.success);
+  }
+
+  static String _count(int n, String word) => '$n $word${n == 1 ? '' : 's'}';
 
   void _toggleSection(String key) {
     HapticFeedback.selectionClick();
     setState(() => _openSection = _openSection == key ? null : key);
   }
 
-  static String _countdownLabel(int s) => s == 0 ? 'manual' : '${s}s';
-
-  /// Short summary shown on a collapsed section header — so the index is
-  /// still informative without expanding (standard settings-app pattern).
+  /// The line under a section title — so the index is still informative
+  /// without unfolding anything.
   String _summaryFor(String key) {
     switch (key) {
       case _general:
-        return '${_resolutionLabel(_resolution)} · $_fps fps';
+        return '${_resolutionLabel(_resolution)}, $_fps fps, sounds ${_sound ? 'on' : 'off'}';
       case _packing:
-        final p = _mode[CaptureMode.pk]!;
-        return 'photos ${_countdownLabel(p.countdown)} · ${p.scanMethod == LabelScanMethod.barcode ? 'barcode' : 'OCR'}';
+        return _modeSummary(_mode[CaptureMode.pk]!);
       case _returns:
-        final p = _mode[CaptureMode.rt]!;
-        return 'photos ${_countdownLabel(p.countdown)} · ${p.scanMethod == LabelScanMethod.barcode ? 'barcode' : 'OCR'}';
+        return _modeSummary(_mode[CaptureMode.rt]!);
       case _storage:
-        return _selectedStoragePath.isNotEmpty
-            ? _selectedStoragePath.split('/').last
-            : 'Not set';
+        final folder = _selectedStoragePath.split('/').where((part) => part.isNotEmpty);
+        return 'Folder: ${folder.isEmpty ? 'not set' : folder.last}';
       default:
-        return '';
+        return 'Version, updates and tour';
     }
+  }
+
+  static String _modeSummary(_ModePrefs p) {
+    final photos = p.countdown == 0 ? 'Photos by tap' : 'Photos after ${p.countdown} s';
+    final scanner = p.scanMethod == LabelScanMethod.barcode ? 'barcode' : 'text scan';
+    return '$photos, $scanner, auto-save ${p.autoSave ? 'on' : 'off'}';
   }
 
   static String _resolutionLabel(ResolutionPreset p) => switch (p) {
@@ -135,296 +272,276 @@ class _SettingsScreenState extends State<SettingsScreen> {
         ResolutionPreset.max => 'Max',
       };
 
+  List<Widget> _generalRows() {
+    final dndBlocked = _dndWhileRecording && !_dndAllowed;
+    return [
+      _choiceRow<ResolutionPreset>(
+        label: 'Resolution',
+        help: 'Video quality in both modes',
+        value: _resolution,
+        options: {
+          for (final p in const [
+            ResolutionPreset.low,
+            ResolutionPreset.medium,
+            ResolutionPreset.high,
+            ResolutionPreset.veryHigh,
+            ResolutionPreset.ultraHigh,
+          ])
+            p: _resolutionLabel(p),
+        },
+        onChanged: (v) {
+          setState(() => _resolution = v);
+          CameraSettingsService.setResolution(v);
+        },
+        isFirst: true,
+      ),
+      _choiceRow<int>(
+        label: 'Frame rate',
+        value: _fps,
+        options: const {30: '30 fps', 60: '60 fps'},
+        onChanged: (v) {
+          setState(() => _fps = v);
+          CameraSettingsService.setFps(v);
+        },
+      ),
+      _switchRow(
+        label: 'Shutter sounds',
+        help: 'Sound for a photo and for recording',
+        value: _sound,
+        onChanged: (v) {
+          setState(() => _sound = v);
+          CameraSettingsService.setSound(v);
+        },
+      ),
+      _switchRow(
+        label: 'Photo timestamp',
+        help: 'Print date and time on saved photos',
+        value: _timestampImage,
+        onChanged: (v) {
+          setState(() => _timestampImage = v);
+          CameraSettingsService.setTimestampImage(v);
+        },
+      ),
+      _switchRow(
+        label: 'Do Not Disturb while recording',
+        help: dndBlocked ? 'Not allowed yet. Tap to allow.' : 'No calls or alerts while recording',
+        warning: dndBlocked,
+        // Shows what will really happen, not only what was chosen.
+        value: _dndWhileRecording && _dndAllowed,
+        onChanged: _setDnd,
+      ),
+    ];
+  }
+
   /// The rows both modes have, in the same order, each stored under its own
   /// mode.
   List<Widget> _modeRows(CaptureMode mode) {
     final p = _mode[mode]!;
     final isPk = mode == CaptureMode.pk;
+    final either = _rtSaveRule == RtSaveRule.either;
     return [
-      _buildRow(
+      _choiceRow<double>(
         label: 'Frame ratio',
-        subtitle: isPk ? 'Default aspect for packing sessions' : 'Default aspect for return sessions',
+        value: CameraSettingsService.normalizeAspect(p.aspect),
+        options: {
+          CameraSettingsService.aspectFull: '16:9',
+          CameraSettingsService.aspect34: '3:4',
+          CameraSettingsService.aspect11: '1:1',
+        },
+        onChanged: (v) {
+          setState(() => p.aspect = v);
+          CameraSettingsService.setAspectDefaultForMode(mode, v);
+        },
         isFirst: true,
-        trailing: _buildDropdown<double>(
-          value: CameraSettingsService.normalizeAspect(p.aspect),
-          items: {
-            CameraSettingsService.aspectFull: '16:9',
-            CameraSettingsService.aspect34: '3:4',
-            CameraSettingsService.aspect11: '1:1',
-          },
-          onChanged: (v) {
-            setState(() => p.aspect = v);
-            CameraSettingsService.setAspectDefaultForMode(mode, v);
-          },
-        ),
       ),
-      _buildRow(
+      _choiceRow<int>(
         label: 'Default zoom',
-        trailing: _buildDropdown<int>(
-          value: p.zoom,
-          items: const {0: '1×', 1: '2×', 2: '3×'},
-          onChanged: (v) {
-            setState(() => p.zoom = v);
-            CameraSettingsService.setZoomDefaultForMode(mode, v);
-          },
-        ),
+        value: p.zoom,
+        options: const {0: '1×', 1: '2×', 2: '3×'},
+        onChanged: (v) {
+          setState(() => p.zoom = v);
+          CameraSettingsService.setZoomDefaultForMode(mode, v);
+        },
       ),
-      _buildRow(
+      _switchRow(
         label: 'Microphone',
-        subtitle: 'Start with the mic on',
-        trailing: _buildSwitch(
-          value: p.mic,
-          onChanged: (v) {
-            setState(() => p.mic = v);
-            CameraSettingsService.setMicDefaultForMode(mode, v);
-          },
-        ),
+        help: 'Start with the mic on',
+        value: p.mic,
+        onChanged: (v) {
+          setState(() => p.mic = v);
+          CameraSettingsService.setMicDefaultForMode(mode, v);
+        },
       ),
-      _buildRow(
+      _choiceRow<int>(
         label: 'Photo countdown',
-        subtitle: isPk
-            ? 'Before the front and back photos. Off = tap CAPTURE for each'
-            : 'Before each return photo. Off = tap CAPTURE for each',
-        trailing: _buildDropdown<int>(
-          value: CameraSettingsService.countdownChoices.contains(p.countdown) ? p.countdown : 3,
-          items: const {0: 'Off', 3: '3 sec', 5: '5 sec', 10: '10 sec'},
-          onChanged: (v) {
-            setState(() => p.countdown = v);
-            CameraSettingsService.setCaptureCountdownForMode(mode, v);
-          },
-        ),
+        help: isPk
+            ? 'For the front and back photo. Off: you tap for each photo'
+            : 'For each return photo. Off: you tap for each photo',
+        value: CameraSettingsService.countdownChoices.contains(p.countdown) ? p.countdown : 3,
+        options: {
+          for (final s in CameraSettingsService.countdownChoices) s: s == 0 ? 'Off' : '$s s',
+        },
+        onChanged: (v) {
+          setState(() => p.countdown = v);
+          CameraSettingsService.setCaptureCountdownForMode(mode, v);
+        },
       ),
       if (isPk)
-        _buildRow(
+        _switchRow(
           label: 'Start video after photos',
-          subtitle: 'Record by itself once front and back are taken. Off = tap to start',
-          trailing: _buildSwitch(
-            value: _pkAutoStartVideo,
-            onChanged: (v) {
-              setState(() => _pkAutoStartVideo = v);
-              CameraSettingsService.setPkAutoStartVideo(v);
-            },
-          ),
+          help: 'Off: you tap to start the video',
+          value: _pkAutoStartVideo,
+          onChanged: (v) {
+            setState(() => _pkAutoStartVideo = v);
+            CameraSettingsService.setPkAutoStartVideo(v);
+          },
         )
       else ...[
-        _buildRow(
+        _linkRow(
           label: 'Return images by QC',
-          subtitle: 'QC OK: no photos. Damaged or different: contents, front, back, serial (optional), then the return label last. Fixed by design.',
-          trailing: const Icon(Icons.lock_outline_rounded, size: 18, color: RfColors.textMuted),
+          help: 'QC OK: no photos. Not OK: contents, front, back, serial (optional), then the return label.',
+          icon: Icons.lock_outline_rounded,
         ),
-        _buildRow(
+        _choiceRow<RtSaveRule>(
           label: 'Save needs',
-          subtitle: _rtSaveRule == RtSaveRule.either
-              ? 'Order ID or AWB - one is enough; the folder is named after it (Order ID first)'
-              : 'A valid Order ID; the AWB is optional',
-          trailing: _buildDropdown<RtSaveRule>(
-            value: _rtSaveRule,
-            items: const {
-              RtSaveRule.either: 'Either one',
-              RtSaveRule.orderIdRequired: 'Order ID',
-            },
-            onChanged: (v) {
-              setState(() => _rtSaveRule = v);
-              CameraSettingsService.setRtSaveRule(v);
-            },
-          ),
+          help: either
+              ? 'One is enough. The folder gets the Order ID, or else the AWB.'
+              : 'A valid Order ID. The AWB is optional.',
+          value: _rtSaveRule,
+          options: const {
+            RtSaveRule.either: 'Either one',
+            RtSaveRule.orderIdRequired: 'Order ID',
+          },
+          onChanged: (v) {
+            setState(() => _rtSaveRule = v);
+            CameraSettingsService.setRtSaveRule(v);
+          },
         ),
       ],
-      _buildRow(
+      _choiceRow<LabelScanMethod>(
         label: 'Label scanner',
-        subtitle: 'What the label screen opens with. BARCODE | TEXT on that screen still switches it for one label.',
-        trailing: _buildDropdown<LabelScanMethod>(
-          value: p.scanMethod,
-          items: const {
-            LabelScanMethod.barcode: 'Barcode',
-            LabelScanMethod.text: 'OCR (text)',
-          },
-          onChanged: (v) {
-            setState(() => p.scanMethod = v);
-            CameraSettingsService.setDefaultScanMethodForMode(mode, v);
-          },
-        ),
+        help: 'The label screen opens with this. You can switch there.',
+        value: p.scanMethod,
+        options: const {
+          LabelScanMethod.barcode: 'Barcode',
+          LabelScanMethod.text: 'Text',
+        },
+        onChanged: (v) {
+          setState(() => p.scanMethod = v);
+          CameraSettingsService.setDefaultScanMethodForMode(mode, v);
+        },
       ),
-      _buildRow(
+      _switchRow(
         label: 'Auto scan',
-        subtitle: 'Scan the label once when the Order ID popup opens',
-        trailing: _buildSwitch(
-          value: p.autoScan,
-          onChanged: (v) {
-            setState(() => p.autoScan = v);
-            CameraSettingsService.setAutoLabelScanForMode(mode, v);
-          },
-        ),
+        help: 'Text scanner only: scans once by itself',
+        value: p.autoScan,
+        onChanged: (v) {
+          setState(() => p.autoScan = v);
+          CameraSettingsService.setAutoLabelScanForMode(mode, v);
+        },
       ),
-      _buildRow(
-        label: 'Auto scan delay',
-        subtitle: 'Wait before auto-scanning the label',
-        trailing: _buildDropdown<int>(
+      if (p.autoScan)
+        _choiceRow<int>(
+          label: 'Auto scan delay',
+          help: 'Wait before it scans',
           value: const [500, 900, 1200, 1500, 2000].contains(p.autoScanDelayMs) ? p.autoScanDelayMs : 900,
-          items: const {500: '0.5s', 900: '0.9s', 1200: '1.2s', 1500: '1.5s', 2000: '2s'},
+          options: const {500: '0.5 s', 900: '0.9 s', 1200: '1.2 s', 1500: '1.5 s', 2000: '2 s'},
           onChanged: (v) {
             setState(() => p.autoScanDelayMs = v);
             CameraSettingsService.setAutoScanDelayMsForMode(mode, v);
           },
         ),
-      ),
-      _buildRow(
+      _switchRow(
         label: 'Auto save after scan',
-        subtitle: 'Save and close the label popup as soon as both Order ID and AWB are read',
-        trailing: _buildSwitch(
-          value: p.autoSave,
-          onChanged: (v) {
-            setState(() => p.autoSave = v);
-            CameraSettingsService.setAutoLabelSaveForMode(mode, v);
-          },
-        ),
+        help: isPk
+            ? 'Saves when Order ID and AWB are both read'
+            : either
+                ? 'Saves when both are read, or 1.5 s after only one'
+                : 'Saves when both are read, or 1.5 s after only the Order ID',
+        value: p.autoSave,
+        onChanged: (v) {
+          setState(() => p.autoSave = v);
+          CameraSettingsService.setAutoLabelSaveForMode(mode, v);
+        },
       ),
     ];
   }
+
+  List<Widget> _storageRows() => [
+        _linkRow(
+          label: 'Storage location',
+          help: _selectedStoragePath.isNotEmpty ? _selectedStoragePath : 'Tap to select a folder',
+          onTap: _pickFolder,
+          isFirst: true,
+        ),
+        if (_selectedStoragePath != CameraSettingsService.storageDefault)
+          _linkRow(
+            label: 'Use default folder',
+            help: CameraSettingsService.storageDefault,
+            icon: Icons.restart_alt_rounded,
+            onTap: _useDefaultFolder,
+          ),
+        _linkRow(
+          label: 'Activity log',
+          help: 'What was done, day by day (last 60 days)',
+          onTap: () {
+            Navigator.of(context).push(
+              MaterialPageRoute<void>(builder: (_) => const ActivityLogScreen()),
+            );
+          },
+        ),
+      ];
 
   @override
   Widget build(BuildContext context) {
     return RfGlassScaffold(
       appBar: const RfGlassAppBar(title: 'Settings'),
-      body: SingleChildScrollView(
-        padding: const EdgeInsets.fromLTRB(16, 14, 16, 32),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            _buildAccordionSection(
-              icon: Icons.tune_rounded,
-              label: _general,
-              sectionKey: _general,
-              children: [
-                _buildRow(
-                  label: 'Resolution',
-                  subtitle: 'Both modes',
-                  isFirst: true,
-                  trailing: _buildDropdown<ResolutionPreset>(
-                    value: _resolution,
-                    items: const {
-                      ResolutionPreset.low: '240p',
-                      ResolutionPreset.medium: '480p',
-                      ResolutionPreset.high: '720p',
-                      ResolutionPreset.veryHigh: '1080p',
-                      ResolutionPreset.ultraHigh: '4K',
-                    },
-                    onChanged: (v) {
-                      setState(() => _resolution = v);
-                      CameraSettingsService.setResolution(v);
-                    },
-                  ),
+      body: SafeArea(
+        top: false,
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.fromLTRB(RfSpace.page, RfSpace.lg, RfSpace.page, RfSpace.xxl),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              _buildAccordionSection(
+                icon: Icons.tune_rounded,
+                label: _general,
+                children: _generalRows(),
+              ),
+              const SizedBox(height: RfSpace.md),
+              _buildAccordionSection(
+                icon: Icons.inventory_2_outlined,
+                label: _packing,
+                children: _modeRows(CaptureMode.pk),
+              ),
+              const SizedBox(height: RfSpace.md),
+              _buildAccordionSection(
+                icon: Icons.assignment_return_outlined,
+                label: _returns,
+                children: _modeRows(CaptureMode.rt),
+              ),
+              const SizedBox(height: RfSpace.md),
+              _buildAccordionSection(
+                icon: Icons.folder_outlined,
+                label: _storage,
+                children: _storageRows(),
+              ),
+              const SizedBox(height: RfSpace.md),
+              _buildAccordionSection(
+                icon: Icons.info_outline_rounded,
+                label: _about,
+                children: const [_AboutCard()],
+              ),
+              const SizedBox(height: RfSpace.lg),
+              Center(
+                child: RfButton.ghost(
+                  icon: Icons.restore_rounded,
+                  label: 'Restore defaults',
+                  onPressed: _restoreDefaults,
                 ),
-                _buildRow(
-                  label: 'Frame rate',
-                  trailing: _buildDropdown<int>(
-                    value: _fps,
-                    items: const {30: '30 fps', 60: '60 fps'},
-                    onChanged: (v) {
-                      setState(() => _fps = v);
-                      CameraSettingsService.setFps(v);
-                    },
-                  ),
-                ),
-                _buildRow(
-                  label: 'Shutter sounds',
-                  subtitle: 'Play a sound when capturing or starting a recording',
-                  trailing: _buildSwitch(
-                    value: _sound,
-                    onChanged: (v) {
-                      setState(() => _sound = v);
-                      CameraSettingsService.setSound(v);
-                    },
-                  ),
-                ),
-                _buildRow(
-                  label: 'Photo timestamp',
-                  subtitle: 'Overlay date and time on saved photos',
-                  trailing: _buildSwitch(
-                    value: _timestampImage,
-                    onChanged: (v) {
-                      setState(() => _timestampImage = v);
-                      CameraSettingsService.setTimestampImage(v);
-                    },
-                  ),
-                ),
-                _buildRow(
-                  label: 'Do Not Disturb while recording',
-                  subtitle: 'Blocks calls and notifications during a recording (needs the Do Not Disturb permission)',
-                  trailing: _buildSwitch(
-                    value: _dndWhileRecording,
-                    onChanged: (v) {
-                      setState(() => _dndWhileRecording = v);
-                      CameraSettingsService.setDndWhileRecording(v);
-                    },
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 12),
-            _buildAccordionSection(
-              icon: Icons.inventory_2_outlined,
-              label: _packing,
-              sectionKey: _packing,
-              children: _modeRows(CaptureMode.pk),
-            ),
-            const SizedBox(height: 12),
-            _buildAccordionSection(
-              icon: Icons.assignment_return_outlined,
-              label: _returns,
-              sectionKey: _returns,
-              children: _modeRows(CaptureMode.rt),
-            ),
-            const SizedBox(height: 12),
-            _buildAccordionSection(
-              icon: Icons.folder_outlined,
-              label: _storage,
-              sectionKey: _storage,
-              children: [
-                _buildRow(
-                  label: 'Storage location',
-                  subtitle: _selectedStoragePath.isNotEmpty ? _selectedStoragePath : 'Tap to select a folder',
-                  isFirst: true,
-                  trailing: const Icon(Icons.chevron_right_rounded, size: 20, color: RfColors.textSecondary),
-                  onTap: () async {
-                    final selectedDir = await FilePicker.platform.getDirectoryPath();
-                    if (selectedDir != null) {
-                      setState(() => _selectedStoragePath = selectedDir);
-                      await CameraSettingsService.setStoragePath(selectedDir);
-                      LocalStorageService.clearCache();
-                    }
-                  },
-                ),
-                _buildRow(
-                  label: 'Activity log',
-                  subtitle: 'Last 60 days — shipment events by day',
-                  trailing: const Icon(Icons.chevron_right_rounded, size: 20, color: RfColors.textSecondary),
-                  onTap: () {
-                    Navigator.of(context).push(
-                      MaterialPageRoute<void>(builder: (_) => const ActivityLogScreen()),
-                    );
-                  },
-                ),
-              ],
-            ),
-            const SizedBox(height: 12),
-            _buildAccordionSection(
-              icon: Icons.info_outline_rounded,
-              label: 'About & Updates',
-              sectionKey: 'About & Updates',
-              children: const [_AboutCard()],
-            ),
-
-            const SizedBox(height: 28),
-
-            RfButton.secondary(
-              icon: Icons.restore_rounded,
-              label: 'Restore defaults',
-              accentColor: RfColors.error,
-              fullWidth: true,
-              onPressed: _restoreDefaults,
-            ),
-          ],
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -433,69 +550,59 @@ class _SettingsScreenState extends State<SettingsScreen> {
   // ─── Widget Builders ─────────────────────────────────────────────────────
 
   /// One accordion section, rendered as a self-contained card: tappable
-  /// header (icon badge + title + summary + rotating chevron) over a
+  /// header (icon badge + title over its summary + rotating chevron) over a
   /// collapsing body. Single-open — opening one closes the previous
   /// (state lives in [_openSection]).
   Widget _buildAccordionSection({
     required IconData icon,
     required String label,
-    required String sectionKey,
     required List<Widget> children,
   }) {
-    final isOpen = _openSection == sectionKey;
-    final summary = isOpen ? '' : _summaryFor(sectionKey);
+    final isOpen = _openSection == label;
 
     return RfGlassContainer(
-      blurEnabled: false,
       radius: RfRadius.lg,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          InkWell(
-            onTap: () => _toggleSection(sectionKey),
-            borderRadius: BorderRadius.circular(RfRadius.lg),
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(16, 15, 16, 15),
-              child: Row(
-                children: [
-                  Container(
-                    width: 34,
-                    height: 34,
-                    decoration: BoxDecoration(
-                      color: Colors.white.withValues(alpha: 0.07),
-                      borderRadius: BorderRadius.circular(10),
-                      border: Border.all(color: Colors.white.withValues(alpha: 0.07)),
+          Semantics(
+            button: true,
+            expanded: isOpen,
+            child: InkWell(
+              onTap: () => _toggleSection(label),
+              borderRadius: BorderRadius.circular(RfRadius.lg),
+              child: Padding(
+                padding: const EdgeInsets.all(RfSpace.lg),
+                child: Row(
+                  children: [
+                    Container(
+                      width: 36,
+                      height: 36,
+                      decoration: BoxDecoration(
+                        color: Colors.white.withValues(alpha: 0.07),
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: Icon(icon, size: 18, color: RfColors.textSecondary),
                     ),
-                    child: Icon(icon, size: 18, color: RfColors.textSecondary),
-                  ),
-                  const SizedBox(width: 13),
-                  Expanded(
-                    child: Text(
-                      label,
-                      style: const TextStyle(
-                        color: RfColors.textPrimary,
-                        fontSize: 15,
-                        fontWeight: FontWeight.w600,
+                    const SizedBox(width: RfSpace.md),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(label, style: RfType.label.copyWith(fontSize: 16)),
+                          const SizedBox(height: 2),
+                          Text(_summaryFor(label), style: const TextStyle(color: RfColors.textMuted, fontSize: 13)),
+                        ],
                       ),
                     ),
-                  ),
-                  if (summary.isNotEmpty) ...[
-                    Flexible(
-                      child: Text(
-                        summary,
-                        overflow: TextOverflow.ellipsis,
-                        textAlign: TextAlign.right,
-                        style: const TextStyle(color: RfColors.textSecondary, fontSize: 13),
-                      ),
+                    const SizedBox(width: RfSpace.sm),
+                    AnimatedRotation(
+                      turns: isOpen ? 0.25 : 0,
+                      duration: RfDuration.fade,
+                      child: const Icon(Icons.chevron_right_rounded, size: 20, color: RfColors.textSecondary),
                     ),
-                    const SizedBox(width: 6),
                   ],
-                  AnimatedRotation(
-                    turns: isOpen ? 0.25 : 0,
-                    duration: RfDuration.fade,
-                    child: const Icon(Icons.chevron_right_rounded, size: 20, color: RfColors.textSecondary),
-                  ),
-                ],
+                ),
               ),
             ),
           ),
@@ -528,142 +635,122 @@ class _SettingsScreenState extends State<SettingsScreen> {
         color: Colors.white.withValues(alpha: 0.09),
       );
 
-  /// One settings row — label (+ optional subtitle) on the left, control on
-  /// the right, hairline separator above unless [isFirst].
-  Widget _buildRow({
+  /// A row with a hairline above it unless it is the first of its section.
+  static Widget _separated(Widget row, {required bool isFirst}) => Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (!isFirst) _hairline(indent: RfSpace.lg),
+          row,
+        ],
+      );
+
+  /// Label and one line of help; the whole row toggles the switch.
+  Widget _switchRow({
     required String label,
-    String? subtitle,
-    required Widget trailing,
+    required String help,
+    required bool value,
+    required ValueChanged<bool> onChanged,
+    bool warning = false,
+  }) {
+    return _separated(
+      SwitchListTile(
+        value: value,
+        onChanged: onChanged,
+        contentPadding: _rowPadding,
+        title: Text(label, style: _rowLabel),
+        subtitle: Text(help, style: warning ? _rowHelp.copyWith(color: RfColors.amber) : _rowHelp),
+      ),
+      isFirst: false,
+    );
+  }
+
+  /// A row that opens something ([onTap]), or only states a fact.
+  static Widget _linkRow({
+    required String label,
+    required String help,
     VoidCallback? onTap,
+    IconData icon = Icons.chevron_right_rounded,
+    bool busy = false,
     bool isFirst = false,
   }) {
-    final content = Padding(
-      padding: const EdgeInsets.fromLTRB(16, 11, 16, 11),
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(minHeight: 32),
-        child: Row(
-          children: [
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(
-                    label,
-                    style: const TextStyle(color: RfColors.textPrimary, fontSize: 14, fontWeight: FontWeight.w500),
-                  ),
-                  if (subtitle != null) ...[
-                    const SizedBox(height: 3),
-                    Text(
-                      subtitle,
-                      style: const TextStyle(color: RfColors.textSecondary, fontSize: 12, height: 1.35),
-                    ),
-                  ],
-                ],
-              ),
-            ),
-            const SizedBox(width: 14),
-            trailing,
-          ],
-        ),
+    return _separated(
+      ListTile(
+        onTap: onTap,
+        contentPadding: _rowPadding,
+        title: Text(label, style: _rowLabel),
+        subtitle: Text(help, style: _rowHelp),
+        trailing: busy
+            ? const SizedBox.square(
+                dimension: 20,
+                child: CircularProgressIndicator(strokeWidth: 2, color: RfColors.textSecondary),
+              )
+            : Icon(icon, size: 20, color: RfColors.textSecondary),
       ),
-    );
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        if (!isFirst) _hairline(indent: 16),
-        if (onTap == null) content else InkWell(onTap: onTap, child: content),
-      ],
+      isFirst: isFirst,
     );
   }
 
-  Widget _buildSwitch({required bool value, required ValueChanged<bool> onChanged}) {
-    return Switch(
-      value: value,
-      onChanged: onChanged,
-      materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-      trackColor: WidgetStateProperty.resolveWith((states) {
-        if (states.contains(WidgetState.selected)) return RfColors.success;
-        return RfColors.border;
-      }),
-      thumbColor: WidgetStateProperty.all(Colors.white),
-      trackOutlineColor: WidgetStateProperty.resolveWith((states) {
-        if (states.contains(WidgetState.selected)) return RfColors.success.withValues(alpha: 0.6);
-        return RfColors.border;
-      }),
+  /// A fact with its value at the right end.
+  static Widget _factRow(String label, String value, {Color color = RfColors.textSecondary}) {
+    return _separated(
+      Padding(
+        padding: const EdgeInsets.symmetric(horizontal: RfSpace.lg, vertical: RfSpace.md),
+        child: Row(children: [
+          Text(label, style: _rowLabel),
+          const SizedBox(width: RfSpace.md),
+          Expanded(child: Text(value, textAlign: TextAlign.right, style: TextStyle(color: color, fontSize: 13))),
+        ]),
+      ),
+      isFirst: false,
     );
   }
 
-  /// Value control — a proper filled pill (value + chevron), tappable as a
-  /// whole. Mechanism is unchanged [PopupMenuButton]; only the trigger's
-  /// visual is a real control instead of bare text.
-  Widget _buildDropdown<T>({
+  /// Label and help, with every choice as a chip below them.
+  Widget _choiceRow<T>({
+    required String label,
+    String? help,
     required T value,
-    required Map<T, String> items,
+    required Map<T, String> options,
     required ValueChanged<T> onChanged,
+    bool isFirst = false,
   }) {
-    return PopupMenuButton<T>(
-      initialValue: value,
-      onSelected: onChanged,
-      offset: const Offset(0, 42),
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-      color: RfColors.surface,
-      elevation: 8,
-      tooltip: '',
-      child: Container(
-        constraints: const BoxConstraints(minHeight: 36),
-        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
-        decoration: BoxDecoration(
-          color: Colors.white.withValues(alpha: 0.07),
-          borderRadius: BorderRadius.circular(RfRadius.chip),
-          border: Border.all(color: Colors.white.withValues(alpha: 0.12)),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
+    return _separated(
+      Padding(
+        padding: const EdgeInsets.fromLTRB(RfSpace.lg, RfSpace.md, RfSpace.lg, RfSpace.xs),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text(
-              items[value] ?? value.toString(),
-              style: const TextStyle(color: RfColors.textPrimary, fontSize: 13.5, fontWeight: FontWeight.w600),
+            Text(label, style: _rowLabel),
+            if (help != null) ...[
+              const SizedBox(height: 2),
+              Text(help, style: _rowHelp),
+            ],
+            const SizedBox(height: RfSpace.xs),
+            Wrap(
+              spacing: RfSpace.sm,
+              children: [
+                for (final option in options.entries)
+                  RfChip(
+                    label: option.value,
+                    active: option.key == value,
+                    minWidth: RfButtonHeight.standard,
+                    onPressed: () => onChanged(option.key),
+                  ),
+              ],
             ),
-            const SizedBox(width: 6),
-            const Icon(Icons.expand_more_rounded, color: RfColors.textSecondary, size: 17),
           ],
         ),
       ),
-      itemBuilder: (context) => items.entries.map((e) {
-        final isSelected = e.key == value;
-        return PopupMenuItem<T>(
-          value: e.key,
-          height: 44,
-          child: Row(
-            children: [
-              Expanded(
-                child: Text(
-                  e.value,
-                  style: TextStyle(
-                    color: isSelected ? Colors.white : RfColors.textPrimary,
-                    fontSize: 14,
-                    fontWeight: isSelected ? FontWeight.w600 : FontWeight.w400,
-                  ),
-                ),
-              ),
-              if (isSelected) const Icon(Icons.check_rounded, color: RfColors.successLight, size: 18),
-            ],
-          ),
-        );
-      }).toList(),
+      isFirst: isFirst,
     );
   }
 }
 
 // ─── About card ──────────────────────────────────────────────────────────
 //
-// Surfaces app version, Shorebird code-push state, Firebase Crashlytics
-// status, and the update / changelog / tour actions. Read-only diagnostics
-// for the operator (Mahika) to verify the rig is healthy. Lives inside the
-// "About & Updates" accordion section, so it carries no card chrome of its
-// own — it matches the row rhythm of the other sections.
+// App version, the update that is running (Shorebird), whether errors are
+// reported (Firebase Crashlytics), and the update / what's new / tour actions.
+// Lives inside the "About & updates" section, so it has no card of its own.
 
 class _AboutCard extends StatefulWidget {
   const _AboutCard();
@@ -696,212 +783,97 @@ class _AboutCardState extends State<_AboutCard> {
   }
 
   Future<void> _checkUpdates() async {
-    if (!_shorebirdAvailable) {
-      final r = await UpdateService.checkManually();
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content: Row(children: [
-          const Icon(Icons.info_outline, color: RfColors.amber, size: 18),
-          const SizedBox(width: 8),
-          Expanded(child: Text(r.message)),
-        ]),
-        duration: const Duration(seconds: 5),
-      ));
-      return;
-    }
+    if (_checking) return;
     setState(() => _checking = true);
     final r = await UpdateService.checkManually();
+    if (_shorebirdAvailable) await _load();
     if (!mounted) return;
     setState(() => _checking = false);
-    await _load();
-    if (!mounted) return;
-    final icon = switch (r.outcome) {
-      UpdateOutcome.upToDate => Icons.check_circle_outline,
-      UpdateOutcome.downloaded || UpdateOutcome.restartRequired => Icons.cloud_download_outlined,
-      UpdateOutcome.unavailable => Icons.info_outline,
-      UpdateOutcome.failed => Icons.error_outline,
-    };
-    final color = switch (r.outcome) {
-      UpdateOutcome.failed => RfColors.error,
-      UpdateOutcome.unavailable => RfColors.amber,
-      _ => RfColors.successLight,
-    };
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-      content: Row(children: [
-        Icon(icon, color: color, size: 18),
-        const SizedBox(width: 8),
-        Expanded(child: Text(r.message)),
-      ]),
-      duration: Duration(seconds: r.outcome == UpdateOutcome.unavailable ? 5 : 3),
-    ));
+    showRfSnack(
+      context,
+      r.message,
+      tone: switch (r.outcome) {
+        UpdateOutcome.failed => RfTone.error,
+        UpdateOutcome.unavailable => RfTone.warning,
+        UpdateOutcome.upToDate || UpdateOutcome.downloaded || UpdateOutcome.restartRequired => RfTone.success,
+      },
+      duration: const Duration(seconds: 5),
+    );
   }
 
   void _showChangelog() {
-    showDialog<void>(
-      context: context,
-      builder: (ctx) => RfGlassDialog(
-        child: AlertDialog(
-          backgroundColor: Colors.transparent,
-          elevation: 0,
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(RfRadius.lg)),
-          title: const Row(children: [
-            Icon(Icons.history_rounded, color: RfColors.action, size: 22),
-            SizedBox(width: 10),
-            Text('What\'s new', style: TextStyle(color: RfColors.textPrimary)),
-          ]),
-          content: SingleChildScrollView(
-            child: Text(
-              UpdateService.latestChangelog,
-              style: const TextStyle(color: RfColors.textPrimary, fontSize: 13, height: 1.4),
-            ),
-          ),
-          actions: [
-            RfButton.secondary(
-              label: 'Close',
-              onPressed: () => Navigator.pop(ctx),
-            ),
-          ],
-        ),
-      ),
-    );
+    unawaited(showRfDialog<void>(
+      context,
+      icon: Icons.history_rounded,
+      title: 'What\'s new',
+      message: UpdateService.latestChangelog,
+      actions: (ctx) => [RfButton.secondary(label: 'Close', onPressed: () => Navigator.pop(ctx))],
+    ));
   }
 
   @override
   Widget build(BuildContext context) {
-    final firebaseUp = Firebase.apps.isNotEmpty;
-    final appName = _info?.appName ?? 'RF Logger';
-    final version = _info != null ? '${_info!.version} (build ${_info!.buildNumber})' : '—';
-    final packageName = _info?.packageName ?? '—';
+    final info = _info;
+    final reports = Firebase.apps.isNotEmpty;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        // Identity block: app icon + name + version
         Padding(
-          padding: const EdgeInsets.fromLTRB(16, 16, 16, 16),
+          padding: const EdgeInsets.all(RfSpace.lg),
           child: Row(children: [
-            SizedBox(
-              width: 46,
-              height: 46,
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(12),
-                child: Image.asset(
-                  'assets/branding/rf_logo.png',
-                  fit: BoxFit.cover,
-                  errorBuilder: (_, __, ___) => Container(
-                    color: RfColors.pkAccent.withAlpha(40),
-                    child: const Icon(Icons.camera_outlined, color: RfColors.pkAccent, size: 22),
-                  ),
-                ),
-              ),
-            ),
-            const SizedBox(width: 13),
+            const RfLogo(),
+            const SizedBox(width: RfSpace.md),
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(appName,
-                      style: const TextStyle(color: RfColors.textPrimary, fontSize: 16, fontWeight: FontWeight.w700)),
-                  const SizedBox(height: 3),
-                  Text('v$version',
-                      style: const TextStyle(color: RfColors.textSecondary, fontSize: 12, fontFamily: 'monospace')),
+                  Text(info?.appName ?? 'RF Logger', style: RfType.heading),
+                  const SizedBox(height: 2),
+                  Text(
+                    info == null ? 'Version —' : 'Version ${info.version} (build ${info.buildNumber})',
+                    style: _SettingsScreenState._rowHelp,
+                  ),
                 ],
               ),
             ),
           ]),
         ),
-
-        _SettingsScreenState._hairline(indent: 16),
-
-        // Diagnostics
-        _infoRow(Icons.tag_outlined, 'Package', packageName, monospace: true),
-        _infoRow(
-          Icons.cloud_outlined,
-          'Crashlytics',
-          firebaseUp ? 'Connected' : 'Not connected',
-          valueColor: firebaseUp ? RfColors.successLight : RfColors.error,
+        _SettingsScreenState._factRow(
+          'Installed update',
+          !_shorebirdAvailable
+              ? 'Not in this build'
+              : _currentPatch == null
+                  ? 'None yet'
+                  : 'Patch $_currentPatch',
         ),
-        _infoRow(
-          Icons.system_update_outlined,
-          'Code-push',
-          _shorebirdAvailable
-              ? (_currentPatch == null ? 'Base release' : 'Patch #$_currentPatch')
-              : (kReleaseMode ? 'Inactive' : 'Debug build'),
-          valueColor: _shorebirdAvailable ? RfColors.successLight : RfColors.textSecondary,
+        // The updater reports the running patch as "next" too.
+        if (_nextPatch != null && _nextPatch != _currentPatch)
+          _SettingsScreenState._factRow('Waiting for restart', 'Patch $_nextPatch', color: RfColors.amber),
+        _SettingsScreenState._factRow(
+          'Error reports',
+          reports ? 'On' : 'Off',
+          color: reports ? RfColors.successLight : RfColors.textSecondary,
         ),
-        if (_nextPatch != null)
-          _infoRow(
-            Icons.download_for_offline_outlined,
-            'Staged update',
-            'Patch #$_nextPatch',
-            valueColor: RfColors.amber,
-          ),
-        _infoRow(Icons.security_outlined, 'Signed by', 'debug keystore', monospace: true),
-
-        _SettingsScreenState._hairline(indent: 16),
-
-        // Actions — full-width rows rather than a cramped 3-button strip.
-        _actionRow(
-          Icons.refresh_rounded,
-          _checking ? 'Checking…' : 'Check for updates',
-          _checking ? null : _checkUpdates,
+        _SettingsScreenState._factRow('App ID', info?.packageName ?? '—'),
+        _SettingsScreenState._linkRow(
+          label: 'Check for updates',
+          help: _checking ? 'Checking…' : 'New versions also download by themselves',
+          icon: Icons.refresh_rounded,
+          busy: _checking,
+          onTap: _checking ? null : _checkUpdates,
         ),
-        _SettingsScreenState._hairline(indent: 52),
-        _actionRow(Icons.history_rounded, 'What\'s new', _showChangelog),
-        _SettingsScreenState._hairline(indent: 52),
-        _actionRow(Icons.help_outline_rounded, 'Replay tour', () => TourDialog.show(context)),
+        _SettingsScreenState._linkRow(
+          label: 'What\'s new',
+          help: 'What the last update changed',
+          onTap: _showChangelog,
+        ),
+        _SettingsScreenState._linkRow(
+          label: 'Replay tour',
+          help: 'How the app works, page by page',
+          onTap: () => TourDialog.show(context),
+        ),
       ],
-    );
-  }
-
-  Widget _infoRow(IconData icon, String label, String value,
-      {Color? valueColor, bool monospace = false}) {
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 11, 16, 11),
-      child: Row(children: [
-        Icon(icon, color: RfColors.textMuted, size: 17),
-        const SizedBox(width: 13),
-        Text(label, style: const TextStyle(color: RfColors.textSecondary, fontSize: 13)),
-        const Spacer(),
-        Flexible(
-          child: Text(
-            value,
-            textAlign: TextAlign.right,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(
-              color: valueColor ?? RfColors.textPrimary,
-              fontSize: 13,
-              fontWeight: FontWeight.w600,
-              fontFamily: monospace ? 'monospace' : null,
-            ),
-          ),
-        ),
-      ]),
-    );
-  }
-
-  Widget _actionRow(IconData icon, String label, VoidCallback? onTap) {
-    final disabled = onTap == null;
-    return InkWell(
-      onTap: onTap,
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
-        child: Row(children: [
-          Icon(icon, size: 19, color: disabled ? RfColors.textMuted : RfColors.action),
-          const SizedBox(width: 13),
-          Expanded(
-            child: Text(
-              label,
-              style: TextStyle(
-                color: disabled ? RfColors.textSecondary : RfColors.textPrimary,
-                fontSize: 14,
-                fontWeight: FontWeight.w500,
-              ),
-            ),
-          ),
-          const Icon(Icons.chevron_right_rounded, size: 20, color: RfColors.textSecondary),
-        ]),
-      ),
     );
   }
 }

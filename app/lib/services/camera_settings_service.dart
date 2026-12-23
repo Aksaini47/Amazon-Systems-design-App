@@ -376,6 +376,8 @@ class CameraSettingsService {
   }
 
   // --- Restore all defaults ---
+  /// The storage folder stays: it says where the evidence is, not how to film,
+  /// and dropping it made every saved order look deleted.
   static Future<void> restoreDefaults() async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove('camera_resolution');
@@ -386,8 +388,6 @@ class CameraSettingsService {
     await prefs.remove('aspect');
     await prefs.remove('pref_option');
     await prefs.remove('mic_default');
-    await prefs.remove('storage_path');
-    await prefs.remove('use_custom_storage');
     await prefs.remove('capture_countdown');
     await prefs.remove('aspect_default');
     await prefs.remove('aspect_default_pk');
@@ -413,6 +413,8 @@ class CameraSettingsService {
     await prefs.remove('pk_auto_start_video');
     await prefs.remove('rt_save_rule');
     await prefs.remove('dnd_while_recording');
+    // "Skip" on the first Do Not Disturb question: ask again.
+    await prefs.remove('dnd_prompt_skipped');
   }
 
   // --- Storage Path ---

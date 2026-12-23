@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:repairfully_camera/screens/activity_log_screen.dart';
 import 'package:repairfully_camera/theme/rf_theme.dart';
+import 'package:repairfully_camera/widgets/rf_button.dart';
 
 /// The Orders view of the activity log: a card per order, Find, quick filters,
 /// the story sheet - with the raw lines still one tap away.
@@ -120,7 +122,7 @@ void main() {
     await tester.tap(find.text('402-1234567-7654321'));
     await tester.pumpAndSettle();
 
-    expect(find.text('WHAT HAPPENED'), findsOneWidget);
+    expect(find.text('What happened'), findsOneWidget);
     expect(find.text('Recording stopped'), findsOneWidget);
     expect(find.text('QC reason: Damaged'), findsOneWidget);
     // The sheet is a lazy list: scroll down to the end of the story.
@@ -137,6 +139,78 @@ void main() {
     expect(find.textContaining(raw, findRichText: true), findsOneWidget);
     expect(find.textContaining('order=402-1234567-7654321', findRichText: true), findsWidgets);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('copying inside the story is confirmed on the button, not behind the sheet', (tester) async {
+    String? clipboard;
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') clipboard = (call.arguments as Map)['text'] as String;
+      return null;
+    });
+    addTearDown(() => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(SystemChannels.platform, null));
+
+    await open(tester);
+    await tester.tap(find.text('402-1234567-7654321'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Copy AWB'));
+    await tester.pump();
+
+    expect(clipboard, '123456789012');
+    expect(find.byTooltip('AWB copied'), findsOneWidget);
+    expect(find.byType(SnackBar), findsNothing);
+    await tester.pump(const Duration(seconds: 2));
+    expect(find.byTooltip('Copy AWB'), findsOneWidget);
+  });
+
+  testWidgets('a long press on a card copies the Order ID and says so', (tester) async {
+    await open(tester);
+    await tester.longPress(find.text('402-1234567-7654321'));
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text('Order ID copied'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 3));
+  });
+
+  testWidgets('a failed order says what went wrong on the card', (tester) async {
+    await open(tester);
+    expect(find.text('Problem'), findsOneWidget);
+    expect(find.text('Order could not be saved'), findsOneWidget);
+    expect(find.text('1 problem'), findsNothing);
+  });
+
+  testWidgets('every filter chip and app bar button has its whole 48 dp, on a 360 dp phone', (tester) async {
+    await open(tester);
+    for (final label in ['All', 'PK', 'RT', 'Problems', 'Drafts']) {
+      final chip = find.widgetWithText(RfChip, label);
+      expect(tester.getSize(chip).height, greaterThanOrEqualTo(48), reason: label);
+    }
+    for (final tip in ['Find', 'Go to date', 'Refresh', 'Export log (.txt)']) {
+      final button = find.ancestor(of: find.byTooltip(tip), matching: find.byType(RfIconButton));
+      final rect = tester.getRect(button);
+      expect(rect.width, greaterThanOrEqualTo(48), reason: tip);
+      expect(rect.right, lessThanOrEqualTo(360), reason: tip);
+    }
+    expect(find.byTooltip('Copy log folder path'), findsNothing);
+  });
+
+  testWidgets('the keyboard hides the chips on a small phone without losing what is being typed', (tester) async {
+    await open(tester);
+    tester.view.physicalSize = const Size(360 * 3, 640 * 3);
+    await tester.tap(find.byTooltip('Find'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), '402');
+    tester.view.viewInsets = const FakeViewPadding(bottom: 300 * 3);
+    await tester.pumpAndSettle();
+
+    expect(find.text('Raw log'), findsNothing);
+    expect(find.widgetWithText(RfChip, 'Drafts'), findsNothing);
+    expect(tester.testTextInput.isVisible, isTrue);
+    expect(tester.widget<EditableText>(find.byType(EditableText)).focusNode.hasFocus, isTrue);
+    expect(tester.takeException(), isNull);
+
+    tester.view.viewInsets = FakeViewPadding.zero;
+    await tester.pumpAndSettle();
+    expect(find.text('Raw log'), findsOneWidget);
+    expect(find.text('402'), findsOneWidget);
   });
 
   testWidgets('the Raw log tab is the old viewer with every line verbatim', (tester) async {
@@ -214,6 +288,6 @@ void main() {
       home: ActivityLogScreen(loader: () async => (path: '/p', days: <ActivityLogDay>[])),
     ));
     await tester.pumpAndSettle();
-    expect(find.text('No activity logged yet.'), findsOneWidget);
+    expect(find.text('No activity logged yet'), findsOneWidget);
   });
 }

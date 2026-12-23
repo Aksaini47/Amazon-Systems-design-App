@@ -83,4 +83,35 @@ void main() {
     await tester.pump();
     expect(tester.getRect(find.byKey(contentKey)).top, lessThan(before));
   });
+
+  testWidgets('a footer stays in view above the keyboard, whatever the content does', (tester) async {
+    final footerKey = GlobalKey();
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = screen;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(MediaQuery(
+      data: const MediaQueryData(
+        size: screen,
+        viewPadding: EdgeInsets.only(bottom: 24),
+        viewInsets: EdgeInsets.only(bottom: 300),
+      ),
+      child: Directionality(
+        textDirection: TextDirection.ltr,
+        child: Align(
+          alignment: Alignment.bottomCenter,
+          child: RfSheetBody(
+            footer: SizedBox(key: footerKey, height: 48),
+            child: SizedBox(key: contentKey, height: 2000),
+          ),
+        ),
+      ),
+    ));
+    final footer = tester.getRect(find.byKey(footerKey));
+    expect(footer.bottom, closeTo(screen.height - 300 - 12, 0.5));
+    await tester.drag(find.byType(SingleChildScrollView), const Offset(0, -5000));
+    await tester.pump();
+    expect(tester.getRect(find.byKey(footerKey)), footer);
+    // The end of the content is not hidden behind it.
+    expect(tester.getRect(find.byKey(contentKey)).bottom, lessThan(footer.top));
+  });
 }

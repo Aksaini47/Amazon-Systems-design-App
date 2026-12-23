@@ -1,8 +1,11 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import '../models/capture_session.dart';
 import '../theme/rf_colors.dart';
 import '../theme/rf_glass.dart';
 import '../widgets/rf_button.dart';
+import '../widgets/rf_feedback.dart';
 
 /// What [VerdictBottomSheet] resolves to — the verdict, plus the sub-reason
 /// card picked underneath it. Exactly one for DAMAGED / DIFFERENT (and the
@@ -30,346 +33,329 @@ enum _Panel { main, damagedSub, differentSub }
 class VerdictBottomSheet extends StatefulWidget {
   final String? orderId;
 
-  const VerdictBottomSheet({super.key, this.orderId});
+  /// What leaving without a verdict does, in the operator's words.
+  final String leaveLabel;
+
+  const VerdictBottomSheet({super.key, this.orderId, this.leaveLabel = 'Cancel'});
+
+  /// Opens the sheet; null = left without a verdict.
+  ///
+  /// Not dismissible by a tap outside or a drag: both happened by accident
+  /// with a parcel in the other hand and dropped the whole save flow.
+  static Future<QcVerdictResult?> show(
+    BuildContext context, {
+    String? orderId,
+    String leaveLabel = 'Cancel',
+  }) {
+    return showModalBottomSheet<QcVerdictResult>(
+      context: context,
+      isScrollControlled: true,
+      isDismissible: false,
+      enableDrag: false,
+      backgroundColor: Colors.transparent,
+      builder: (_) => VerdictBottomSheet(orderId: orderId, leaveLabel: leaveLabel),
+    );
+  }
 
   @override
   State<VerdictBottomSheet> createState() => _VerdictBottomSheetState();
 }
 
 class _VerdictBottomSheetState extends State<VerdictBottomSheet> {
-  // Explicit history stack rather than a hardcoded "back goes to main": a
-  // sub-panel is only ever entered from main (DAMAGED or DIFFERENT), so Back
-  // from it returns to main, and Back from main closes the sheet.
-  final List<_Panel> _history = [_Panel.main];
-  _Panel get _panel => _history.last;
-  bool _forward = true;
+  _Panel _panel = _Panel.main;
+  bool _done = false;
 
-  void _goTo(_Panel panel) {
-    setState(() {
-      _forward = true;
-      _history.add(panel);
-    });
+  /// The sheet comes up right under the STOP button. One more tap meant for
+  /// that must not land on a verdict or on [VerdictBottomSheet.leaveLabel], so
+  /// nothing here answers while it slides in and for a moment after.
+  final _tooSoon = Timer(const Duration(milliseconds: 600), () {});
+
+  @override
+  void dispose() {
+    _tooSoon.cancel();
+    super.dispose();
   }
 
-  void _goBack() {
-    if (_history.length == 1) {
-      Navigator.pop(context);
-      return;
-    }
-    setState(() {
-      _forward = false;
-      _history.removeLast();
-    });
+  void _goTo(_Panel panel) {
+    if (!_tooSoon.isActive) setState(() => _panel = panel);
   }
 
   void _finish(QCVerdict verdict, List<QCSubReason> subReasons) {
+    if (_done || _tooSoon.isActive) return;
+    _done = true;
     Navigator.pop(context, QcVerdictResult(verdict, subReasons));
   }
 
-  void _onDamagedSubPicked(QCSubReason picked) => _finish(QCVerdict.damaged, [picked]);
+  void _leave() {
+    if (!_done && !_tooSoon.isActive) unawaited(Navigator.maybePop(context));
+  }
 
-  void _onDifferentSubPicked(QCSubReason picked) => _confirmDifferent(picked);
-
-  void _confirmDifferent(QCSubReason picked) {
-    showDialog<void>(
-      context: context,
-      builder: (ctx) => RfGlassDialog(
-        child: AlertDialog(
-          backgroundColor: Colors.transparent,
-          elevation: 0,
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(RfRadius.lg)),
-          title: const Text('Flag as Fraud?', style: TextStyle(color: RfColors.textPrimary)),
-          content: const Text(
-            'This will flag the order as potential buyer fraud (swap/different item returned).\n\nSAFE-T claim will be triggered automatically.',
-            style: TextStyle(color: RfColors.textSecondary, fontSize: 13),
-          ),
-          actions: [
-            RfButton.secondary(
-              label: 'Cancel',
-              onPressed: () => Navigator.pop(ctx),
-            ),
-            RfButton.danger(
-              label: 'Yes, Flag Fraud',
-              onPressed: () {
-                Navigator.pop(ctx); // Close dialog
-                _finish(QCVerdict.different, [picked]); // Close sheet
-              },
-            ),
-          ],
-        ),
-      ),
+  Future<void> _confirmDifferent(QCSubReason picked) async {
+    final ok = await showRfConfirm(
+      context,
+      icon: Icons.gpp_bad_outlined,
+      title: 'Flag as fraud?',
+      message: 'Marks this return as a different item (possible buyer fraud). '
+          'The office dashboard picks it up for the SAFE-T claim.',
+      confirmLabel: 'Yes, flag fraud',
+      danger: true,
     );
+    if (ok && mounted) _finish(QCVerdict.different, [picked]);
   }
 
   @override
   Widget build(BuildContext context) {
-    return RfGlassSheet(
-      maxHeightFactor: 0.85,
-      child: SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            // Drag handle (fixed)
-            Padding(
-              padding: const EdgeInsets.only(top: 12, bottom: 8),
-              child: Container(width: 36, height: 4, decoration: BoxDecoration(color: RfColors.glassBorder(0.35), borderRadius: BorderRadius.circular(2))),
-            ),
-
-            // Title (fixed — swaps with the panel, but stays put so the
-            // slide reads as "the choices moved", not "the sheet did").
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 24),
-              child: Column(
-                children: [
-                  Text(_titleFor(_panel), style: const TextStyle(color: RfColors.textPrimary, fontSize: 17, fontWeight: FontWeight.bold)),
-                  const SizedBox(height: 4),
-                  if (widget.orderId != null)
-                    Text('Order: ${widget.orderId}', style: const TextStyle(color: RfColors.textSecondary, fontSize: 12, fontFamily: 'monospace')),
-                  const SizedBox(height: 16),
-                ],
+    return PopScope(
+      // System Back inside "Damage detail" goes back one step, like the Back
+      // button does. It used to throw the whole save flow away.
+      canPop: _panel == _Panel.main,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) _goTo(_Panel.main);
+      },
+      child: RfGlassSheet(
+        maxHeightFactor: 0.9,
+        child: SafeArea(
+          top: false,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              // Title (fixed — swaps with the panel, but stays put so the
+              // slide reads as "the choices moved", not "the sheet did").
+              Padding(
+                padding: const EdgeInsets.fromLTRB(RfSpace.xxl, RfSpace.xl, RfSpace.xxl, RfSpace.md),
+                child: Column(
+                  children: [
+                    Text(_titleFor(_panel), textAlign: TextAlign.center, style: RfType.heading),
+                    if (widget.orderId != null) ...[
+                      const SizedBox(height: RfSpace.xs),
+                      Text(
+                        'Order ${widget.orderId}',
+                        textAlign: TextAlign.center,
+                        style: RfType.caption.copyWith(fontFamily: 'monospace'),
+                      ),
+                    ],
+                  ],
+                ),
               ),
-            ),
 
-            // Panel content — slides horizontally on every switch instead
-            // of expanding in place, and resizes smoothly between the
-            // 5-card main grid and the shorter sub-reason grids.
-            Flexible(
-              child: SingleChildScrollView(
-                padding: const EdgeInsets.fromLTRB(20, 4, 20, 20),
-                child: AnimatedSize(
-                  duration: RfDuration.pageTransition,
-                  curve: RfDuration.enter,
-                  alignment: Alignment.topCenter,
-                  child: AnimatedSwitcher(
-                    duration: RfDuration.pageTransition,
-                    switchInCurve: RfDuration.enter,
-                    switchOutCurve: RfDuration.exit,
-                    transitionBuilder: (child, animation) {
-                      final entering = child.key == ValueKey(_panel);
-                      final dx = _forward ? 1.0 : -1.0;
-                      final tween = entering
-                          ? Tween<Offset>(begin: Offset(dx, 0), end: Offset.zero)
-                          : Tween<Offset>(begin: Offset(-dx, 0), end: Offset.zero);
-                      return ClipRect(
-                        child: SlideTransition(
-                          position: tween.animate(animation),
-                          child: FadeTransition(opacity: animation, child: child),
-                        ),
-                      );
-                    },
-                    layoutBuilder: (currentChild, previousChildren) => Stack(
-                      alignment: Alignment.topCenter,
-                      children: [...previousChildren, if (currentChild != null) currentChild],
-                    ),
-                    child: KeyedSubtree(
-                      key: ValueKey(_panel),
-                      child: _buildPanel(_panel),
+              // Panel content — slides horizontally on every switch instead
+              // of expanding in place, and resizes smoothly between the
+              // 5-card main list and the shorter sub-reason lists.
+              Flexible(
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.fromLTRB(RfSpace.page, 0, RfSpace.page, RfSpace.page),
+                  child: AnimatedSize(
+                    duration: RfDuration.slide,
+                    curve: RfDuration.enter,
+                    alignment: Alignment.topCenter,
+                    child: AnimatedSwitcher(
+                      duration: RfDuration.slide,
+                      switchInCurve: RfDuration.enter,
+                      switchOutCurve: RfDuration.exit,
+                      transitionBuilder: (child, animation) {
+                        // Main lives on the left, the sub-panels on the right.
+                        final isMain = child.key == const ValueKey(_Panel.main);
+                        final slide = Tween<Offset>(
+                          begin: Offset(isMain ? -1 : 1, 0),
+                          end: Offset.zero,
+                        ).animate(animation);
+                        return ClipRect(
+                          child: SlideTransition(
+                            position: slide,
+                            child: FadeTransition(
+                              opacity: animation,
+                              // Cards take taps only while they stand still, so
+                              // a double tap on DAMAGED cannot also pick the
+                              // sub-reason that slides in underneath.
+                              child: AnimatedBuilder(
+                                animation: animation,
+                                builder: (_, inner) => IgnorePointer(
+                                  ignoring: !animation.isCompleted,
+                                  child: inner,
+                                ),
+                                child: child,
+                              ),
+                            ),
+                          ),
+                        );
+                      },
+                      layoutBuilder: (currentChild, previousChildren) => Stack(
+                        alignment: Alignment.topCenter,
+                        children: [...previousChildren, if (currentChild != null) currentChild],
+                      ),
+                      child: KeyedSubtree(
+                        key: ValueKey(_panel),
+                        child: _buildPanel(_panel),
+                      ),
                     ),
                   ),
                 ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );
   }
 
   String _titleFor(_Panel panel) => switch (panel) {
-        _Panel.main => 'QC VERDICT',
-        _Panel.damagedSub => 'DAMAGE DETAIL',
-        _Panel.differentSub => 'RETURN DETAIL',
+        _Panel.main => 'QC verdict',
+        _Panel.damagedSub => 'How is it damaged?',
+        _Panel.differentSub => 'What came back?',
       };
 
-  Widget _buildPanel(_Panel panel) {
-    switch (panel) {
-      case _Panel.main:
-        return Column(
-          key: const ValueKey('main-column'),
-          children: [
-            _VerdictButton(
-              icon: Icons.check_circle_outline,
+  Widget _buildPanel(_Panel panel) => switch (panel) {
+        _Panel.main => _cards([
+            _VerdictCard(
+              icon: Icons.check_circle_outline_rounded,
               label: 'OK',
               description: 'Product matches what was sent',
               color: RfColors.successLight,
               onTap: () => _finish(QCVerdict.ok, const []),
             ),
-            const SizedBox(height: 8),
-            _VerdictButton(
+            _VerdictCard(
               icon: Icons.warning_amber_rounded,
               label: 'DAMAGED',
-              description: 'Arrived damaged or defective',
+              description: 'Arrived damaged, defective or used',
               color: RfColors.amber,
+              opensMore: true,
               onTap: () => _goTo(_Panel.damagedSub),
             ),
-            const SizedBox(height: 8),
-            _VerdictButton(
+            _VerdictCard(
               icon: Icons.dangerous_outlined,
               label: 'DIFFERENT',
               description: 'Fraud / swap — different item',
-              color: RfColors.error,
+              color: RfColors.errorText,
+              opensMore: true,
               onTap: () => _goTo(_Panel.differentSub),
             ),
-            const SizedBox(height: 8),
             // No sub-reason panel here: the damaged / different sub-reasons
             // belong to DAMAGED and DIFFERENT only (Sir, 2026-10-24). It
             // resolves straight away, and — as before — without the
             // fraud-confirm dialog that only plain DIFFERENT shows.
-            _VerdictButton(
+            _VerdictCard(
               icon: Icons.broken_image_outlined,
               label: 'DAMAGED + DIFFERENT',
               description: 'Damaged AND different item',
-              color: RfColors.rtAccent,
+              color: RfColors.rtText,
               onTap: () => _finish(QCVerdict.damagedDifferent, const []),
             ),
-            const SizedBox(height: 8),
-            _VerdictButton(
+            _VerdictCard(
               icon: Icons.inventory_2_outlined,
               label: 'EMPTY BOX',
               description: 'Box arrived with no product inside',
               color: RfColors.warning,
               onTap: () => _finish(QCVerdict.emptyBox, const [QCSubReason.emptyBoxReceived]),
             ),
-            const SizedBox(height: 16),
-            _footerButton(label: 'Cancel', onTap: () => Navigator.pop(context)),
-          ],
-        );
+            RfButton.secondary(
+              label: widget.leaveLabel,
+              fullWidth: true,
+              onPressed: _leave,
+            ),
+          ]),
+        _Panel.damagedSub => _cards([
+            for (final (reason, icon) in const [
+              (QCSubReason.heavilyDamaged, Icons.report_problem_rounded),
+              (QCSubReason.minorDamage, Icons.warning_amber_rounded),
+              (QCSubReason.mildlyUsed, Icons.recycling_rounded),
+              (QCSubReason.heavilyUsed, Icons.delete_sweep_rounded),
+            ])
+              _VerdictCard(
+                icon: icon,
+                label: reason.shortLabel,
+                description: reason.label,
+                color: RfColors.amber,
+                onTap: () => _finish(QCVerdict.damaged, [reason]),
+              ),
+            _backButton(),
+          ]),
+        _Panel.differentSub => _cards([
+            for (final (reason, icon) in const [
+              (QCSubReason.differentItem, Icons.swap_horiz_rounded),
+              (QCSubReason.counterfeitItem, Icons.gpp_bad_rounded),
+            ])
+              _VerdictCard(
+                icon: icon,
+                label: reason.shortLabel,
+                description: reason.label,
+                color: RfColors.errorText,
+                onTap: () => _confirmDifferent(reason),
+              ),
+            _backButton(),
+          ]),
+      };
 
-      case _Panel.damagedSub:
-        return Column(
-          key: const ValueKey('damaged-column'),
-          children: [
-            _VerdictButton(
-              icon: Icons.report_problem_rounded,
-              label: 'HEAVILY DAMAGED',
-              description: QCSubReason.heavilyDamaged.label,
-              color: RfColors.amber,
-              onTap: () => _onDamagedSubPicked(QCSubReason.heavilyDamaged),
-            ),
-            const SizedBox(height: 8),
-            _VerdictButton(
-              icon: Icons.warning_amber_rounded,
-              label: 'MINOR DAMAGE',
-              description: QCSubReason.minorDamage.label,
-              color: RfColors.amber,
-              onTap: () => _onDamagedSubPicked(QCSubReason.minorDamage),
-            ),
-            const SizedBox(height: 8),
-            _VerdictButton(
-              icon: Icons.recycling_rounded,
-              label: 'MILDLY USED',
-              description: QCSubReason.mildlyUsed.label,
-              color: RfColors.amber,
-              onTap: () => _onDamagedSubPicked(QCSubReason.mildlyUsed),
-            ),
-            const SizedBox(height: 8),
-            _VerdictButton(
-              icon: Icons.delete_sweep_rounded,
-              label: 'HEAVILY USED',
-              description: QCSubReason.heavilyUsed.label,
-              color: RfColors.amber,
-              onTap: () => _onDamagedSubPicked(QCSubReason.heavilyUsed),
-            ),
-            const SizedBox(height: 16),
-            _footerButton(label: '← Back', onTap: _goBack),
-          ],
-        );
+  Widget _backButton() => RfButton.secondary(
+        icon: Icons.arrow_back_rounded,
+        label: 'Back',
+        fullWidth: true,
+        onPressed: () => _goTo(_Panel.main),
+      );
 
-      case _Panel.differentSub:
-        return Column(
-          key: const ValueKey('different-column'),
-          children: [
-            _VerdictButton(
-              icon: Icons.swap_horiz_rounded,
-              label: 'DIFFERENT ITEM',
-              description: QCSubReason.differentItem.label,
-              color: RfColors.error,
-              onTap: () => _onDifferentSubPicked(QCSubReason.differentItem),
-            ),
-            const SizedBox(height: 8),
-            _VerdictButton(
-              icon: Icons.gpp_bad_rounded,
-              label: 'COUNTERFEIT / FAKE',
-              description: QCSubReason.counterfeitItem.label,
-              color: RfColors.error,
-              onTap: () => _onDifferentSubPicked(QCSubReason.counterfeitItem),
-            ),
-            const SizedBox(height: 16),
-            _footerButton(label: '← Back', onTap: _goBack),
+  /// The cards 8 dp apart, with more air before the way out at the bottom.
+  Widget _cards(List<Widget> children) => Column(
+        children: [
+          for (var i = 0; i < children.length; i++) ...[
+            if (i > 0) SizedBox(height: i == children.length - 1 ? RfSpace.lg : RfSpace.sm),
+            children[i],
           ],
-        );
-    }
-  }
-
-  Widget _footerButton({required String label, required VoidCallback onTap}) {
-    return RfButton.secondary(label: label, fullWidth: true, onPressed: onTap);
-  }
+        ],
+      );
 }
 
-/// Verdict / sub-reason card — liquid-glass treatment (fixed, non-scrolling
-/// sets qualify per the Phase 4 rollout rule). [RfLiquidGlassContainer]
-/// already provides an equivalent press-morph (1.0 → 0.97) + haptic, so
-/// this widget no longer needs its own AnimationController/GestureDetector.
-class _VerdictButton extends StatelessWidget {
+/// One verdict or sub-reason. The colour sits in the icon and the outline; the
+/// words stay white so they can be read at arm's length. Grows with the
+/// phone's text size (a fixed 60 dp card used to cut the text).
+class _VerdictCard extends StatelessWidget {
   final IconData icon;
   final String label;
   final String description;
   final Color color;
+
+  /// Shows a `>`: one more question follows.
+  final bool opensMore;
   final VoidCallback onTap;
 
-  const _VerdictButton({
+  const _VerdictCard({
     required this.icon,
     required this.label,
     required this.description,
     required this.color,
     required this.onTap,
+    this.opensMore = false,
   });
 
   @override
   Widget build(BuildContext context) {
-    return SizedBox(
-      height: 60,
-      child: RfLiquidGlassContainer(
-        // No backdrop blur: this sheet is shown over the LIVE camera in RT
-        // mode, and five blurred buttons there re-blur the video every frame.
-        blur: 0,
-        onTap: onTap,
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-        tint: color.withValues(alpha: 0.12),
-        borderColor: color.withValues(alpha: 0.45),
-        child: Row(
-          children: [
-            Container(
-              padding: const EdgeInsets.all(7),
-              decoration: BoxDecoration(
-                color: color.withAlpha(45),
-                shape: BoxShape.circle,
-              ),
-              child: Icon(icon, color: color, size: 18),
+    return RfPressCard(
+      onTap: onTap,
+      radius: RfRadius.card + 2,
+      padding: const EdgeInsets.symmetric(horizontal: RfSpace.md, vertical: RfSpace.md),
+      tint: Color.alphaBlend(color.withValues(alpha: 0.07), RfColors.surface),
+      borderColor: color.withValues(alpha: 0.38),
+      child: Row(
+        children: [
+          Container(
+            width: 36,
+            height: 36,
+            decoration: BoxDecoration(color: color.withValues(alpha: 0.16), shape: BoxShape.circle),
+            child: Icon(icon, color: color, size: 20),
+          ),
+          const SizedBox(width: RfSpace.md),
+          Expanded(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(label, style: RfType.label.copyWith(fontWeight: FontWeight.w700, letterSpacing: 0.2)),
+                const SizedBox(height: 2),
+                Text(description, style: RfType.caption),
+              ],
             ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.center,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    label,
-                    style: TextStyle(color: color, fontSize: 13.5, fontWeight: FontWeight.w700),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                  Text(
-                    description,
-                    style: const TextStyle(color: RfColors.textSecondary, fontSize: 10.5),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                ],
-              ),
-            ),
-          ],
-        ),
+          ),
+          if (opensMore)
+            const Icon(Icons.chevron_right_rounded, color: RfColors.textSecondary, size: 22),
+        ],
       ),
     );
   }

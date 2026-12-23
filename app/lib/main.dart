@@ -11,9 +11,12 @@ import 'theme/rf_theme.dart';
 import 'screens/home_screen.dart';
 import 'screens/trial_gate.dart';
 import 'services/activity_log_service.dart';
+import 'services/crash_reporting.dart';
+import 'services/dnd_service.dart';
 import 'services/update_service.dart';
 import 'utils/volume_button_service.dart';
 import 'widgets/demo_watermark_overlay.dart';
+import 'widgets/rf_feedback.dart';
 
 /// Prod entrypoint — demo entrypoint is lib/main_demo.dart, which calls the
 /// same bootstrap() with isDemo: true. Both share this one Dart app; only
@@ -34,6 +37,23 @@ Future<void> bootstrap({required bool isDemo}) async {
     WidgetsFlutterBinding.ensureInitialized();
     SystemChrome.setSystemUIOverlayStyle(rfSystemUiStyle);
 
+    // Before anything that can fail, and with or without Firebase.
+    FlutterError.onError = (details) {
+      // Silent = a picture that did not load; the screen shows that itself.
+      if (!details.silent) CrashReporting.noteUncaught(details.exception, details.stack);
+      if (Firebase.apps.isNotEmpty) {
+        FirebaseCrashlytics.instance.recordFlutterFatalError(details);
+      } else {
+        FlutterError.presentError(details);
+      }
+    };
+    // Errors from the platform side, outside this zone.
+    PlatformDispatcher.instance.onError = (error, stack) {
+      _reportUncaught(error, stack);
+      return true;
+    };
+    if (kReleaseMode) ErrorWidget.builder = (_) => const RfBrokenPart();
+
     // Real installed version for meta.json provenance (never crash the boot
     // over it — the fallback 'unknown' is visible and honest).
     try {
@@ -47,19 +67,9 @@ Future<void> bootstrap({required bool isDemo}) async {
     // OR the runtime native init fails, we just skip Crashlytics — the
     // rest of the app continues normally. Sir's flag for "is the JSON
     // wired?" is purely runtime via `Firebase.apps.isNotEmpty`.
-    bool crashlyticsActive = false;
     try {
       await Firebase.initializeApp();
-      crashlyticsActive = Firebase.apps.isNotEmpty;
-      if (crashlyticsActive) {
-        // Route every uncaught Flutter framework error into Crashlytics.
-        // PlatformDispatcher catches platform-channel errors that Flutter
-        // doesn't (e.g. Dart code crashes outside the framework).
-        FlutterError.onError = FirebaseCrashlytics.instance.recordFlutterFatalError;
-        PlatformDispatcher.instance.onError = (error, stack) {
-          FirebaseCrashlytics.instance.recordError(error, stack, fatal: true);
-          return true;
-        };
+      if (Firebase.apps.isNotEmpty) {
         // Disable Crashlytics in debug to avoid log noise — only ship reports
         // from release builds.
         await FirebaseCrashlytics.instance
@@ -73,6 +83,12 @@ Future<void> bootstrap({required bool isDemo}) async {
     }
 
     VolumeButtonService(); // Initialize singleton, register MethodChannel
+
+    // A recording that ended in a crash leaves the phone silenced; put the
+    // operator's own Do Not Disturb level back.
+    unawaited(DndService.restore().then((changed) {
+      if (changed) unawaited(ActivityLogService.log(event: 'dnd_restored'));
+    }));
 
     // Cold-start marker — first entry in both the local activity log and its
     // Firestore mirror for this launch, so a session's later events can be
@@ -90,14 +106,17 @@ Future<void> bootstrap({required bool isDemo}) async {
     unawaited(UpdateService.checkAndDownloadSilently());
 
     runApp(const RepairfullyApp());
-  }, (error, stack) {
-    // runZonedGuarded handler: forward to Crashlytics when active, always
-    // log to stderr so local dev sees the trace.
-    debugPrint('UNCAUGHT ZONE ERROR: $error\n$stack');
-    if (Firebase.apps.isNotEmpty) {
-      FirebaseCrashlytics.instance.recordError(error, stack, fatal: true);
-    }
-  }));
+  }, _reportUncaught));
+}
+
+/// An error nobody caught: into the activity log, which the operator can open,
+/// and to Crashlytics when that is there.
+void _reportUncaught(Object error, StackTrace stack) {
+  debugPrint('UNCAUGHT: $error\n$stack');
+  CrashReporting.noteUncaught(error, stack);
+  if (Firebase.apps.isNotEmpty) {
+    unawaited(FirebaseCrashlytics.instance.recordError(error, stack, fatal: true));
+  }
 }
 
 class RepairfullyApp extends StatelessWidget {

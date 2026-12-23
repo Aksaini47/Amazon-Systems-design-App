@@ -67,8 +67,8 @@ class AnalyticsService {
     Map<String, String>? extra,
     String? sessionId,
   }) async {
-    if (Firebase.apps.isEmpty) return;
     try {
+      if (Firebase.apps.isEmpty) return;
       final deviceId = await _deviceId();
       if (deviceId == null || deviceId.isEmpty) return;
       final patch = await _patchNumber();

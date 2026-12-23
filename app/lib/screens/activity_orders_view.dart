@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
@@ -6,7 +7,9 @@ import 'package:flutter/services.dart';
 import '../theme/rf_colors.dart';
 import '../theme/rf_glass.dart';
 import '../utils/activity_log_model.dart';
+import '../widgets/rf_button.dart';
 import '../widgets/rf_fast_scroller.dart';
+import '../widgets/rf_feedback.dart';
 
 const _weekdays = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 const _months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -29,9 +32,8 @@ String _hhmmss(DateTime? t) => t == null ? '' : '${_hhmm(t)}:${t.second.toString
 Color _outcomeColor(ActivityOutcome o) => switch (o) {
       ActivityOutcome.saved => RfColors.successLight,
       ActivityOutcome.draft => RfColors.amber,
-      ActivityOutcome.problem => RfColors.error,
-      ActivityOutcome.edited => RfColors.info,
-      ActivityOutcome.incomplete => RfColors.textMuted,
+      ActivityOutcome.problem => RfColors.errorText,
+      ActivityOutcome.edited || ActivityOutcome.incomplete || ActivityOutcome.deleted => RfColors.textSecondary,
     };
 
 String _outcomeLabel(ActivityOutcome o) => switch (o) {
@@ -40,6 +42,7 @@ String _outcomeLabel(ActivityOutcome o) => switch (o) {
       ActivityOutcome.problem => 'Problem',
       ActivityOutcome.edited => 'Edited',
       ActivityOutcome.incomplete => 'Not finished',
+      ActivityOutcome.deleted => 'Deleted',
     };
 
 IconData _outcomeIcon(ActivityOutcome o) => switch (o) {
@@ -48,16 +51,17 @@ IconData _outcomeIcon(ActivityOutcome o) => switch (o) {
       ActivityOutcome.problem => Icons.error_rounded,
       ActivityOutcome.edited => Icons.edit_rounded,
       ActivityOutcome.incomplete => Icons.hourglass_empty_rounded,
+      ActivityOutcome.deleted => Icons.delete_outline_rounded,
     };
 
 Color _severityColor(ActivitySeverity s) => switch (s) {
       ActivitySeverity.info => RfColors.textMuted,
       ActivitySeverity.success => RfColors.successLight,
       ActivitySeverity.warning => RfColors.amber,
-      ActivitySeverity.error => RfColors.error,
+      ActivitySeverity.error => RfColors.errorText,
     };
 
-Color _modeColor(String? mode) => mode == 'RT' ? RfColors.rtAccent : RfColors.pkAccent;
+Widget _modeTag(String mode) => mode == 'RT' ? const RfTag.rt() : const RfTag.pk();
 
 /// "QC: Damaged - Heavily damaged" for a group, or ''.
 String _qcText(ActivityGroup g) {
@@ -115,24 +119,35 @@ Widget _highlighted(String text, String query, TextStyle style, {int maxLines = 
 // the raw view's measured rows, but nothing needs laying out: the rows are
 // single-line and sized from the text scale).
 
+int _appProblems(ActivityDayModel d) => d.system?.issueCount ?? 0;
+
+bool _hasProblems(ActivityDayModel d) => d.problemCount > 0 || _appProblems(d) > 0;
+
 class _Metrics {
   final TextScaler scaler;
   const _Metrics(this.scaler);
 
   static const double lineHeight = 1.3;
-  double e(double px) => scaler.scale(px);
-
-  double get headerTitle => e(15 * 1.25);
-  double get headerSummary => e(12 * 1.25);
-  double get headerExtent => 16 + headerTitle + 3 + headerSummary + 8;
-
-  double get row1 => e(14 * lineHeight) + 2;
-  double get row2 => e(12 * lineHeight) + 8;
-  double get row3 => e(12 * lineHeight);
   static const double gap = 8;
-  double get cardExtent => 10 + row1 + 6 + row2 + 4 + row3 + 10 + gap;
 
-  double get systemExtent => 12 + e(13 * lineHeight) + 12 + gap;
+  /// Height of one line of [size] text.
+  double line(double size) => scaler.scale(size) * lineHeight;
+
+  double get headerTitle => line(15);
+  double get headerSummary => line(12);
+  /// Days with problems say so on a second summary line.
+  double headerExtent(ActivityDayModel d) => 16 + headerTitle + 4 + headerSummary * (_hasProblems(d) ? 2 : 1) + 8;
+
+  /// An [RfTag]: 11 sp at 1.2, or its 13 dp icon, and 3 dp above and below.
+  double get tagRow => math.max(13, scaler.scale(11) * 1.2) + 6;
+  double get idRow => math.max(line(15), tagRow);
+  double get problemRow => math.max(14, line(12));
+  double get factRow => line(12);
+
+  double cardExtent(ActivityGroup g) =>
+      12 + idRow + 8 + tagRow + (g.issueCount > 0 ? 4 + problemRow : 0) + 4 + factRow + 12 + gap;
+
+  double get systemExtent => math.max(48, 28 + line(13)) + gap;
 }
 
 sealed class _Row {
@@ -168,10 +183,10 @@ class _Plan {
     for (var d = 0; d < days.length; d++) {
       dayFirstRow.add(rows.length);
       rows.add(_HeaderRow(d));
-      extents.add(m.headerExtent);
+      extents.add(m.headerExtent(days[d]));
       for (final g in days[d].groups) {
         rows.add(_GroupRow(d, g));
-        extents.add(m.cardExtent);
+        extents.add(m.cardExtent(g));
       }
       final sys = days[d].system;
       if (sys != null) {
@@ -222,9 +237,7 @@ class ActivityOrdersView extends StatefulWidget {
 }
 
 class ActivityOrdersViewState extends State<ActivityOrdersView> {
-  static const _gutter = 14.0;
   static const _padTop = 4.0;
-  static const _padBottom = 16.0;
 
   final ScrollController _scroll = ScrollController();
   _Plan? _plan;
@@ -263,7 +276,7 @@ class ActivityOrdersViewState extends State<ActivityOrdersView> {
     final target = plan.starts[plan.dayFirstRow[best]];
     _scroll.animateTo(
       math.min(target, _scroll.position.maxScrollExtent),
-      duration: const Duration(milliseconds: 350),
+      duration: const Duration(milliseconds: 300),
       curve: Curves.easeOutCubic,
     );
   }
@@ -273,10 +286,13 @@ class ActivityOrdersViewState extends State<ActivityOrdersView> {
     final clamped = MediaQuery.textScalerOf(context).clamp(maxScaleFactor: 1.3);
     final plan = _planFor(clamped);
     final metrics = _Metrics(clamped);
+    // The list runs under the navigation bar: keep the last card above it.
+    final safeBottom = MediaQuery.paddingOf(context).bottom;
     return MediaQuery(
       data: MediaQuery.of(context).copyWith(textScaler: clamped),
       child: RfFastScroller(
         controller: _scroll,
+        bottomInset: 4 + safeBottom,
         labelAt: (offset) {
           if (plan.rows.isEmpty) return '';
           final row = plan.rows[plan.rowAt(offset - _padTop)];
@@ -284,7 +300,7 @@ class ActivityOrdersViewState extends State<ActivityOrdersView> {
         },
         child: ListView.custom(
           controller: _scroll,
-          padding: const EdgeInsets.fromLTRB(0, _padTop, _gutter, _padBottom),
+          padding: EdgeInsets.fromLTRB(RfSpace.page, _padTop, RfSpace.page, RfSpace.page + safeBottom),
           itemExtentBuilder: (row, _) => row < plan.rows.length ? plan.extentAt(row) : 0,
           childrenDelegate: _ExactDelegate(
             builder: (context, i) => i < plan.rows.length ? _build(plan.rows[i], metrics) : null,
@@ -358,15 +374,19 @@ class _DayHeader extends StatelessWidget {
     final drafts = day.count(ActivityOutcome.draft);
     final open = day.count(ActivityOutcome.incomplete);
     final problems = day.problemCount;
-    final base = _ts(12, color: RfColors.textSecondary, height: 1.25);
+    final appProblems = _appProblems(day);
+    final base = _ts(12, color: RfColors.textSecondary);
 
     final spans = <InlineSpan>[
       TextSpan(text: day.orderCount == 1 ? '1 order' : '${day.orderCount} orders'),
       if (saved > 0) TextSpan(text: '  ·  $saved saved', style: base.copyWith(color: RfColors.successLight)),
       if (drafts > 0) TextSpan(text: '  ·  $drafts draft${drafts == 1 ? '' : 's'}', style: base.copyWith(color: RfColors.amber)),
       if (open > 0) TextSpan(text: '  ·  $open not finished'),
-      if (problems > 0) TextSpan(text: '  ·  $problems with problems', style: base.copyWith(color: RfColors.error)),
     ];
+    final wrong = [
+      if (problems > 0) '$problems with problems',
+      if (appProblems > 0) '$appProblems app problem${appProblems == 1 ? '' : 's'}',
+    ].join('  ·  ');
     final title = activityFriendlyDay(day.day, now);
     final longDay = title == 'Today' || title == 'Yesterday' ? ' · ${activityLongDay(day.day)}' : '';
 
@@ -379,18 +399,23 @@ class _DayHeader extends StatelessWidget {
             height: metrics.headerTitle,
             child: Text.rich(
               TextSpan(children: [
-                TextSpan(text: title, style: _ts(15, weight: FontWeight.w800, height: 1.25)),
-                if (longDay.isNotEmpty) TextSpan(text: longDay, style: _ts(12, color: RfColors.textMuted, height: 1.25)),
+                TextSpan(text: title, style: _ts(15, weight: FontWeight.w700)),
+                if (longDay.isNotEmpty) TextSpan(text: longDay, style: _ts(12, color: RfColors.textMuted)),
               ]),
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
             ),
           ),
-          const SizedBox(height: 3),
+          const SizedBox(height: 4),
           SizedBox(
             height: metrics.headerSummary,
             child: Text.rich(TextSpan(children: spans), style: base, maxLines: 1, overflow: TextOverflow.ellipsis),
           ),
+          if (wrong.isNotEmpty)
+            SizedBox(
+              height: metrics.headerSummary,
+              child: Text(wrong, maxLines: 1, overflow: TextOverflow.ellipsis, style: base.copyWith(color: RfColors.errorText)),
+            ),
         ],
       ),
     );
@@ -398,53 +423,6 @@ class _DayHeader extends StatelessWidget {
 }
 
 // ─── Cards ───────────────────────────────────────────────────────────────
-
-class _ModeBadge extends StatelessWidget {
-  final String mode;
-  const _ModeBadge(this.mode);
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
-      decoration: BoxDecoration(
-        color: _modeColor(mode).withValues(alpha: 0.2),
-        borderRadius: BorderRadius.circular(5),
-      ),
-      child: Text(mode, style: _ts(10, color: _modeColor(mode), weight: FontWeight.w800, height: 1.2)),
-    );
-  }
-}
-
-class _Chip extends StatelessWidget {
-  final IconData? icon;
-  final String text;
-  final Color color;
-  const _Chip({this.icon, required this.text, required this.color});
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-      decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.14),
-        borderRadius: BorderRadius.circular(8),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          if (icon != null) ...[
-            Icon(icon, size: 12, color: color),
-            const SizedBox(width: 4),
-          ],
-          Flexible(
-            child: Text(text, maxLines: 1, overflow: TextOverflow.ellipsis, style: _ts(12, color: color, weight: FontWeight.w600)),
-          ),
-        ],
-      ),
-    );
-  }
-}
 
 class _GroupCard extends StatelessWidget {
   final ActivityGroup group;
@@ -454,13 +432,19 @@ class _GroupCard extends StatelessWidget {
 
   const _GroupCard({required this.group, required this.query, required this.metrics, required this.onTap});
 
+  void _copyId(BuildContext context) {
+    HapticFeedback.selectionClick();
+    Clipboard.setData(ClipboardData(text: group.orderId!));
+    showRfSnack(context, 'Order ID copied', tone: RfTone.success, duration: const Duration(milliseconds: 1400));
+  }
+
   @override
   Widget build(BuildContext context) {
     final g = group;
     final outcome = g.outcome;
     final color = _outcomeColor(outcome);
     final qc = _qcText(g);
-    final issues = g.issueCount;
+    final problem = g.problemText;
     final hasOrder = g.orderId != null;
 
     final summary = [
@@ -470,85 +454,89 @@ class _GroupCard extends StatelessWidget {
       '${g.events.length} steps',
     ].join('  ·  ');
 
-    return SizedBox(
-      height: metrics.cardExtent,
-      child: Padding(
-        padding: const EdgeInsets.only(bottom: _Metrics.gap),
-        child: Material(
-          color: RfColors.card,
-          borderRadius: BorderRadius.circular(12),
-          clipBehavior: Clip.antiAlias,
-          child: InkWell(
-            onTap: onTap,
-            onLongPress: hasOrder
-                ? () {
-                    HapticFeedback.selectionClick();
-                    Clipboard.setData(ClipboardData(text: g.orderId!));
-                    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-                      content: Text('Order ID copied'),
-                      duration: Duration(milliseconds: 1400),
-                      behavior: SnackBarBehavior.floating,
-                    ));
-                  }
-                : null,
-            child: Row(
-              children: [
-                Container(width: 4, color: color),
-                Expanded(
-                  child: Padding(
-                    padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        SizedBox(
-                          height: metrics.row1,
-                          child: Row(
-                            children: [
-                              if (g.mode != null) ...[_ModeBadge(g.mode!), const SizedBox(width: 8)],
-                              Expanded(
-                                child: hasOrder
-                                    ? _highlighted(g.orderId!, query, _ts(14, weight: FontWeight.w700, mono: true))
-                                    : Text(
-                                        'No Order ID yet',
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: _ts(14, color: RfColors.textSecondary, weight: FontWeight.w600),
-                                      ),
-                              ),
-                              const SizedBox(width: 8),
-                              Text(_hhmm(g.start), style: _ts(12, color: RfColors.textMuted, mono: true)),
-                            ],
+    return Padding(
+      padding: const EdgeInsets.only(bottom: _Metrics.gap),
+      child: RfGlassContainer(
+        onTap: onTap,
+        onLongPress: hasOrder ? () => _copyId(context) : null,
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            ColoredBox(color: color, child: const SizedBox(width: 4)),
+            Expanded(
+              child: Padding(
+                padding: const EdgeInsets.all(12),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    SizedBox(
+                      height: metrics.idRow,
+                      child: Row(
+                        children: [
+                          if (g.mode != null) ...[_modeTag(g.mode!), const SizedBox(width: 8)],
+                          Expanded(
+                            child: hasOrder
+                                // Shrinks rather than cuts: a part of an Order ID is no use.
+                                ? FittedBox(
+                                    fit: BoxFit.scaleDown,
+                                    alignment: Alignment.centerLeft,
+                                    child: _highlighted(g.orderId!, query, _ts(15, weight: FontWeight.w700, mono: true)),
+                                  )
+                                : Text(
+                                    'No Order ID yet',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: _ts(14, color: RfColors.textSecondary, weight: FontWeight.w600),
+                                  ),
                           ),
-                        ),
-                        const SizedBox(height: 6),
-                        SizedBox(
-                          height: metrics.row2,
-                          child: Row(
-                            children: [
-                              _Chip(icon: _outcomeIcon(outcome), text: _outcomeLabel(outcome), color: color),
-                              if (qc.isNotEmpty) ...[
-                                const SizedBox(width: 6),
-                                Flexible(child: _Chip(text: qc, color: RfColors.info)),
-                              ],
-                              if (issues > 0) ...[
-                                const SizedBox(width: 6),
-                                _Chip(text: issues == 1 ? '1 problem' : '$issues problems', color: RfColors.error),
-                              ],
-                            ],
-                          ),
-                        ),
-                        const SizedBox(height: 4),
-                        SizedBox(
-                          height: metrics.row3,
-                          child: _highlighted(summary, query, _ts(12, color: RfColors.textSecondary)),
-                        ),
-                      ],
+                          const SizedBox(width: 8),
+                          Text(_hhmm(g.start), style: _ts(12, color: RfColors.textMuted, mono: true)),
+                        ],
+                      ),
                     ),
-                  ),
+                    const SizedBox(height: 8),
+                    SizedBox(
+                      height: metrics.tagRow,
+                      child: Row(
+                        children: [
+                          RfTag(_outcomeLabel(outcome), color: color, icon: _outcomeIcon(outcome)),
+                          if (qc.isNotEmpty) ...[
+                            const SizedBox(width: 8),
+                            Flexible(child: RfTag(qc, color: g.qc == 'ok' ? RfColors.textSecondary : RfColors.amber)),
+                          ],
+                        ],
+                      ),
+                    ),
+                    if (problem.isNotEmpty) ...[
+                      const SizedBox(height: 4),
+                      SizedBox(
+                        height: metrics.problemRow,
+                        child: Row(
+                          children: [
+                            const Icon(Icons.error_outline_rounded, size: 14, color: RfColors.errorText),
+                            const SizedBox(width: 4),
+                            Expanded(
+                              child: Text(
+                                problem,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: _ts(12, color: RfColors.errorText, weight: FontWeight.w600),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                    const SizedBox(height: 4),
+                    SizedBox(
+                      height: metrics.factRow,
+                      child: _highlighted(summary, query, _ts(12, color: RfColors.textSecondary)),
+                    ),
+                  ],
                 ),
-              ],
+              ),
             ),
-          ),
+          ],
         ),
       ),
     );
@@ -566,41 +554,32 @@ class _SystemCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final n = group.events.length;
     final issues = group.issueCount;
-    return SizedBox(
-      height: metrics.systemExtent,
-      child: Padding(
-        padding: const EdgeInsets.only(bottom: _Metrics.gap),
-        child: Material(
-          color: RfColors.card.withValues(alpha: 0.6),
-          borderRadius: BorderRadius.circular(12),
-          clipBehavior: Clip.antiAlias,
-          child: InkWell(
-            onTap: onTap,
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
-              child: Row(
-                children: [
-                  const Icon(Icons.phone_android_rounded, size: 16, color: RfColors.textMuted),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      'App and camera activity',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: _ts(13, color: RfColors.textSecondary, weight: FontWeight.w600),
-                    ),
-                  ),
-                  if (issues > 0) ...[
-                    Text('$issues problem${issues == 1 ? '' : 's'}', style: _ts(12, color: RfColors.error, weight: FontWeight.w600)),
-                    const SizedBox(width: 8),
-                  ],
-                  Text('$n step${n == 1 ? '' : 's'}', style: _ts(12, color: RfColors.textMuted)),
-                  const SizedBox(width: 4),
-                  const Icon(Icons.chevron_right_rounded, size: 18, color: RfColors.textMuted),
-                ],
+    return Padding(
+      padding: const EdgeInsets.only(bottom: _Metrics.gap),
+      child: RfGlassContainer(
+        onTap: onTap,
+        tint: RfColors.card.withValues(alpha: 0.6),
+        padding: const EdgeInsets.symmetric(horizontal: 12),
+        child: Row(
+          children: [
+            const Icon(Icons.phone_android_rounded, size: 16, color: RfColors.textMuted),
+            const SizedBox(width: 8),
+            Expanded(
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                alignment: Alignment.centerLeft,
+                child: Text('App and camera activity', style: _ts(13, color: RfColors.textSecondary, weight: FontWeight.w600)),
               ),
             ),
-          ),
+            const SizedBox(width: 8),
+            // One of the two: there is no room for both at large text.
+            if (issues > 0)
+              Text('$issues problem${issues == 1 ? '' : 's'}', style: _ts(12, color: RfColors.errorText, weight: FontWeight.w600))
+            else
+              Text('$n step${n == 1 ? '' : 's'}', style: _ts(12, color: RfColors.textMuted)),
+            const SizedBox(width: 4),
+            const Icon(Icons.chevron_right_rounded, size: 18, color: RfColors.textMuted),
+          ],
         ),
       ),
     );
@@ -629,7 +608,11 @@ Future<void> showActivityGroupSheet(
       minChildSize: 0.4,
       maxChildSize: 0.96,
       builder: (ctx, scroll) => RfGlassSheet(
-        child: _GroupSheet(group: group, day: day, now: now, query: query, scroll: scroll),
+        // Its own Material: the sheet's fill would hide every press effect.
+        child: Material(
+          type: MaterialType.transparency,
+          child: _GroupSheet(group: group, day: day, now: now, query: query, scroll: scroll),
+        ),
       ),
     ),
   );
@@ -652,14 +635,49 @@ class _GroupSheetState extends State<_GroupSheet> {
   bool _technicalSteps = false;
   bool _rawOpen = false;
 
+  /// What was just copied. Said on the button itself: a message at the bottom
+  /// of the screen would be hidden behind this sheet.
+  String? _copied;
+  Timer? _copiedTimer;
+
+  @override
+  void dispose() {
+    _copiedTimer?.cancel();
+    super.dispose();
+  }
+
   void _copy(String text, String what) {
     HapticFeedback.selectionClick();
     Clipboard.setData(ClipboardData(text: text));
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-      content: Text('$what copied'),
-      duration: const Duration(milliseconds: 1400),
-      behavior: SnackBarBehavior.floating,
-    ));
+    _copiedTimer?.cancel();
+    setState(() => _copied = what);
+    _copiedTimer = Timer(const Duration(milliseconds: 1400), () {
+      if (mounted) setState(() => _copied = null);
+    });
+  }
+
+  Widget _copyButton(String text, String what) {
+    final done = _copied == what;
+    return RfIconButton(
+      icon: done ? Icons.check_rounded : Icons.copy_rounded,
+      color: done ? RfColors.successLight : null,
+      tooltip: done ? '$what copied' : 'Copy $what',
+      onPressed: () => _copy(text, what),
+    );
+  }
+
+  /// One "label, value, copy button" line of the facts table.
+  TableRow _fact(String label, String value, {Color? color, bool mono = false, String? copyAs}) {
+    Widget text = Text(value, style: _ts(14, color: color ?? RfColors.textPrimary, weight: FontWeight.w600, mono: mono));
+    if (mono) text = FittedBox(fit: BoxFit.scaleDown, alignment: Alignment.centerLeft, child: text);
+    return TableRow(children: [
+      Padding(
+        padding: const EdgeInsets.only(top: 6, bottom: 6, right: 16),
+        child: Text(label, style: _ts(12, color: RfColors.textMuted)),
+      ),
+      if (copyAs == null) text else GestureDetector(behavior: HitTestBehavior.opaque, onTap: () => _copy(value, copyAs), child: text),
+      if (copyAs == null) const SizedBox.shrink() else _copyButton(value, copyAs),
+    ]);
   }
 
   @override
@@ -668,71 +686,63 @@ class _GroupSheetState extends State<_GroupSheet> {
     final steps = _technicalSteps ? g.events : g.majorEvents;
     final hidden = g.events.length - g.majorEvents.length;
     final outcome = g.outcome;
-    final color = _outcomeColor(outcome);
     final qc = _qcText(g);
+    final problem = g.problemText;
     final bottom = MediaQuery.viewPaddingOf(context).bottom;
     final span = g.start == null
         ? ''
         : g.end != null && _hhmm(g.end) != _hhmm(g.start)
             ? '${_hhmm(g.start)} – ${_hhmm(g.end)}'
             : _hhmm(g.start);
+    final dayName = activityFriendlyDay(widget.day, widget.now);
+    final longDay = dayName == 'Today' || dayName == 'Yesterday' ? ' · ${activityLongDay(widget.day)}' : '';
 
     return ListView(
       controller: widget.scroll,
-      padding: EdgeInsets.fromLTRB(20, 10, 20, 20 + bottom),
+      padding: EdgeInsets.fromLTRB(RfSpace.page, 0, RfSpace.page, RfSpace.page + bottom),
       children: [
-        Center(
-          child: Container(
-            width: 36,
-            height: 4,
-            decoration: BoxDecoration(color: RfColors.glassBorder(0.2), borderRadius: BorderRadius.circular(2)),
-          ),
-        ),
-        const SizedBox(height: 14),
+        const RfSheetHandle(),
+        const SizedBox(height: 4),
         Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            if (g.mode != null) ...[_ModeBadge(g.mode!), const SizedBox(width: 10)],
+            if (g.mode != null) ...[_modeTag(g.mode!), const SizedBox(width: 8)],
             Expanded(
               child: g.orderId != null
-                  ? _highlighted(g.orderId!, widget.query, _ts(18, weight: FontWeight.w800, mono: true), maxLines: 2)
+                  ? FittedBox(
+                      fit: BoxFit.scaleDown,
+                      alignment: Alignment.centerLeft,
+                      child: _highlighted(g.orderId!, widget.query, _ts(17, weight: FontWeight.w700, mono: true)),
+                    )
                   : Text(
                       g.isSystem ? 'App and camera activity' : 'No Order ID yet',
-                      style: _ts(18, weight: FontWeight.w800),
+                      style: _ts(17, weight: FontWeight.w700),
                     ),
             ),
-            if (g.orderId != null)
-              IconButton(
-                tooltip: 'Copy Order ID',
-                constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
-                icon: const Icon(Icons.copy_rounded, size: 20, color: RfColors.textSecondary),
-                onPressed: () => _copy(g.orderId!, 'Order ID'),
-              ),
+            if (g.orderId != null) _copyButton(g.orderId!, 'Order ID'),
           ],
         ),
         Text(
-          '${activityFriendlyDay(widget.day, widget.now)}${activityFriendlyDay(widget.day, widget.now).contains(',') ? '' : ' · ${activityLongDay(widget.day)}'}'
-          '${span.isEmpty ? '' : '  ·  $span'}',
-          style: _ts(12.5, color: RfColors.textSecondary),
+          '$dayName$longDay${span.isEmpty ? '' : '  ·  $span'}',
+          style: _ts(12, color: RfColors.textSecondary),
         ),
         if (!g.isSystem) ...[
-          const SizedBox(height: 14),
-          Wrap(
-            spacing: 18,
-            runSpacing: 12,
+          const SizedBox(height: 12),
+          Table(
+            columnWidths: const {0: IntrinsicColumnWidth(), 1: FlexColumnWidth(), 2: FixedColumnWidth(48)},
+            defaultVerticalAlignment: TableCellVerticalAlignment.middle,
             children: [
-              _Fact('Result', _outcomeLabel(outcome), color: color),
-              if (qc.isNotEmpty) _Fact('QC reason', qc),
-              if (g.awb != null) _Fact('AWB', g.awb!, mono: true, onCopy: () => _copy(g.awb!, 'AWB')),
-              if (g.videoLength.isNotEmpty) _Fact('Video', g.videoLength),
-              if (g.photoCount > 0) _Fact('Photos', '${g.photoCount}'),
-              if (g.issueCount > 0) _Fact('Problems', '${g.issueCount}', color: RfColors.error),
-              if (g.session != null) _Fact('App session', g.session!, mono: true, onCopy: () => _copy(g.session!, 'Session ID')),
+              _fact('Result', _outcomeLabel(outcome), color: _outcomeColor(outcome)),
+              if (problem.isNotEmpty) _fact('Problem', problem, color: RfColors.errorText),
+              if (qc.isNotEmpty) _fact('QC reason', qc),
+              if (g.awb != null) _fact('AWB', g.awb!, mono: true, copyAs: 'AWB'),
+              if (g.videoLength.isNotEmpty) _fact('Video', g.videoLength),
+              if (g.photoCount > 0) _fact('Photos', '${g.photoCount}'),
+              if (g.session != null) _fact('App session', g.session!, mono: true, copyAs: 'Session ID'),
             ],
           ),
         ],
         const SizedBox(height: 20),
-        Text('WHAT HAPPENED', style: _ts(11, color: RfColors.textSecondary, weight: FontWeight.w700, height: 1.2).copyWith(letterSpacing: 1.2)),
+        const Text('What happened', style: RfType.section),
         const SizedBox(height: 8),
         if (steps.isEmpty)
           Padding(
@@ -743,11 +753,11 @@ class _GroupSheetState extends State<_GroupSheet> {
         if (hidden > 0)
           Align(
             alignment: Alignment.centerLeft,
-            child: TextButton.icon(
+            child: RfButton.ghost(
+              label: _technicalSteps ? 'Hide $hidden technical steps' : 'Show $hidden more technical steps',
+              icon: _technicalSteps ? Icons.visibility_off_rounded : Icons.visibility_rounded,
+              size: RfButtonSize.small,
               onPressed: () => setState(() => _technicalSteps = !_technicalSteps),
-              icon: Icon(_technicalSteps ? Icons.visibility_off_rounded : Icons.visibility_rounded, size: 18),
-              label: Text(_technicalSteps ? 'Hide $hidden technical steps' : 'Show $hidden more technical steps'),
-              style: TextButton.styleFrom(minimumSize: const Size(48, 48), foregroundColor: RfColors.info),
             ),
           ),
         const SizedBox(height: 8),
@@ -766,47 +776,25 @@ class _GroupSheetState extends State<_GroupSheet> {
             children: [
               Align(
                 alignment: Alignment.centerLeft,
-                child: TextButton.icon(
+                child: RfButton.secondary(
+                  label: _copied == 'Log lines' ? 'Copied' : 'Copy all lines',
+                  icon: _copied == 'Log lines' ? Icons.check_rounded : Icons.copy_all_rounded,
+                  size: RfButtonSize.small,
                   onPressed: () => _copy(g.events.map((e) => e.raw).join('\n'), 'Log lines'),
-                  icon: const Icon(Icons.copy_all_rounded, size: 18),
-                  label: const Text('Copy all lines'),
-                  style: TextButton.styleFrom(minimumSize: const Size(48, 48), foregroundColor: RfColors.info),
                 ),
               ),
-              SelectableText(
-                g.events.map((e) => e.raw).join('\n\n'),
-                style: const TextStyle(color: RfColors.textPrimary, fontSize: 11.5, fontFamily: 'monospace', height: 1.45),
+              Align(
+                alignment: Alignment.centerLeft,
+                child: SelectableText(
+                  g.events.map((e) => e.raw).join('\n\n'),
+                  style: const TextStyle(color: RfColors.textPrimary, fontSize: 11.5, fontFamily: 'monospace', height: 1.45),
+                ),
               ),
             ],
           ),
         ),
       ],
     );
-  }
-}
-
-class _Fact extends StatelessWidget {
-  final String label;
-  final String value;
-  final Color? color;
-  final bool mono;
-  final VoidCallback? onCopy;
-
-  const _Fact(this.label, this.value, {this.color, this.mono = false, this.onCopy});
-
-  @override
-  Widget build(BuildContext context) {
-    final content = Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Text(label, style: _ts(11, color: RfColors.textMuted, height: 1.2)),
-        const SizedBox(height: 2),
-        Text(value, style: _ts(14, color: color ?? RfColors.textPrimary, weight: FontWeight.w700, mono: mono)),
-      ],
-    );
-    if (onCopy == null) return content;
-    return InkWell(onTap: onCopy, borderRadius: BorderRadius.circular(6), child: Padding(padding: const EdgeInsets.all(2), child: content));
   }
 }
 
@@ -826,17 +814,18 @@ class _Step extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           SizedBox(
-            width: 62,
+            // Grows with the text size, so the time never breaks in two.
+            width: MediaQuery.textScalerOf(context).scale(60),
             child: Padding(
-              padding: const EdgeInsets.only(top: 1),
-              child: Text(_hhmmss(event.time), style: _ts(11.5, color: RfColors.textMuted, mono: true)),
+              padding: const EdgeInsets.only(top: 2),
+              child: Text(_hhmmss(event.time), style: _ts(11, color: RfColors.textMuted, mono: true)),
             ),
           ),
           SizedBox(
-            width: 18,
+            width: 20,
             child: Column(
               children: [
-                const SizedBox(height: 5),
+                const SizedBox(height: 4),
                 Container(
                   width: 10,
                   height: 10,
@@ -852,7 +841,7 @@ class _Step extends StatelessWidget {
           ),
           Expanded(
             child: Padding(
-              padding: const EdgeInsets.only(bottom: 12),
+              padding: const EdgeInsets.only(left: 4, bottom: 12),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
@@ -863,7 +852,8 @@ class _Step extends StatelessWidget {
                         weight: info.severity == ActivitySeverity.info ? FontWeight.w500 : FontWeight.w700),
                   ),
                   if (info.detail != null)
-                    Text(info.detail!, style: _ts(12, color: info.severity == ActivitySeverity.error ? RfColors.error : RfColors.textSecondary)),
+                    Text(info.detail!,
+                        style: _ts(12, color: info.severity == ActivitySeverity.error ? RfColors.errorText : RfColors.textSecondary)),
                 ],
               ),
             ),

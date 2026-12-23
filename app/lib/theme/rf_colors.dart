@@ -13,26 +13,41 @@ class RfColors {
 
   // ─── BRAND / ACCENT TOKENS ────────────────────────────────────────────
 
-  /// Brand primary — kept for the legacy [primary] alias only; the revamp no
-  /// longer paints anything navy.
-  static const navy = Color(0xFF0A1B3F);
-
-  /// Action / primary CTA — terracotta, the Claude desktop accent. White text.
+  /// Accent terracotta — cursor, focus ring, tab indicator, small icons.
   /// (The launcher icon and native splash keep the older brand orange; those
   /// are native assets and cannot change in an OTA patch.)
   static const action = Color(0xFFD97757);
 
+  /// Fill of the ONE primary button on a screen. Deeper than [action] so white
+  /// text on it passes 4.5:1 (4.75).
+  static const actionFill = Color(0xFFB85636);
+
   /// Pressed / deeper terracotta.
   static const actionDeep = Color(0xFFC6613F);
 
-  /// PK mode accent — packing flow. Soft blue, deep enough for white text.
+  /// PK mode accent — packing flow. Icons, borders and tints; for TEXT on the
+  /// grey surfaces use [pkText].
   static const pkAccent = Color(0xFF4C8BD0);
 
   /// RT mode accent — return flow. Red-coral: reads as the higher-stakes flow.
+  /// For TEXT on the grey surfaces use [rtText].
   static const rtAccent = Color(0xFFD9534A);
 
-  /// FBA badge / future tier accent (legacy alias retained).
-  static const fbaAccent = Color(0xFFF78166);
+  /// The mode colours as text: 4.5:1 or better on every grey, also on their
+  /// own tint (see test/widgets/rf_colors_contrast_test.dart).
+  static const pkText = Color(0xFF8AB8EB);
+  static const rtText = Color(0xFFF39A91);
+
+  // ─── BUTTON FILLS ─────────────────────────────────────────────────────
+
+  /// Black button — a strong action that is not THE primary one.
+  static const ink = Color(0xFF141413);
+
+  /// Grey button — Cancel, Back, Skip, Close.
+  static const grey = Color(0xFF454540);
+
+  /// Red button — only a confirm that destroys something.
+  static const dangerFill = Color(0xFFB63B33);
 
   // ─── DARK SURFACE TOKENS (warm greys — Claude desktop dark) ───────────
 
@@ -67,16 +82,26 @@ class RfColors {
   static Color glassBorder([double opacity = 0.28]) =>
       Colors.white.withValues(alpha: opacity);
 
+  /// The 1 px line around cards, buttons, fields and sheets.
+  static const hairline = Color(0x1FFFFFFF);
+
+  /// Smoky disc / pill behind controls that float over the live camera.
+  static const smoke = Color(0x8C000000);
+
+  /// Over the whole camera picture while a photo is taken.
+  static const dim = Color(0x59000000);
+
   // ─── TEXT TOKENS ──────────────────────────────────────────────────────
 
   /// Primary text on dark surfaces — warm off-white.
   static const textPrimary = Color(0xFFFAF9F5);
 
   /// Secondary text — supporting descriptions, metadata.
-  static const textSecondary = Color(0xFFB5B3A9);
+  static const textSecondary = Color(0xFFC2C0B6);
 
-  /// Muted text — timestamps, hints, low-priority labels.
-  static const textMuted = Color(0xFF918F86);
+  /// Muted text — timestamps, hints, low-priority labels. Still 4.5:1 on
+  /// [surface], the lightest grey it is used on.
+  static const textMuted = Color(0xFFA9A69C);
 
   // ─── STATUS TOKENS ────────────────────────────────────────────────────
 
@@ -89,11 +114,11 @@ class RfColors {
   /// Success tinted bg for confirmation cards.
   static const successBg = Color(0xFF22362D);
 
-  /// Error / form failure / system error.
+  /// Error / form failure / system error. For TEXT use [errorText].
   static const error = Color(0xFFE5675B);
 
-  /// Error darker — borders + dark accents.
-  static const errorDark = Color(0xFF8F2F28);
+  /// Error wording on the grey surfaces.
+  static const errorText = Color(0xFFF2938A);
 
   /// Error tinted bg.
   static const errorBg = Color(0xFF402523);
@@ -113,28 +138,17 @@ class RfColors {
   /// Recording indicator — the universal vivid "REC" red. Deliberately NOT
   /// the softer [error] token: while recording, the dot must be unmissable.
   static const recording = Color(0xFFFF3B30);
-
-  // ─── LEGACY ALIASES (kept until migration complete) ───────────────────
-  @Deprecated('Use RfColors.action')
-  static const orange = action;
-  @Deprecated('Use RfColors.card')
-  static const navyDeep = card;
-  static const primary = navy;
-  static const successBorder = success;
-  static const errorBorder = errorDark;
 }
 
 /// Border-radius tokens.
 class RfRadius {
   RfRadius._();
-  /// Default for rectangular buttons (legacy) + small cards.
-  static const button = 10.0;
   static const card = 12.0;
   static const chip = 8.0;
   /// Hero blocks / large modals.
   static const lg = 16.0;
-  /// Sharp / data block.
-  static const precise = 4.0;
+  /// Bottom sheets and dialogs.
+  static const sheet = 20.0;
   /// Fully-rounded pill/capsule — every button, chip and round control.
   static const pill = 999.0;
 }
@@ -148,8 +162,7 @@ class RfButtonHeight {
   static const large = 56.0;
 }
 
-/// Animation timings. Mahika §V "200-300ms for micro-interactions,
-/// 400ms for page transitions".
+/// Animation timings. Mahika §V "200-300ms for micro-interactions".
 class RfDuration {
   RfDuration._();
   static const press = Duration(milliseconds: 200);
@@ -157,7 +170,6 @@ class RfDuration {
   static const controlsFade = Duration(milliseconds: 250);
   static const slide = Duration(milliseconds: 300);
   static const pulse = Duration(milliseconds: 1000);
-  static const pageTransition = Duration(milliseconds: 400);
 
   /// Standard curves — enter decelerates, exit accelerates, press eases out.
   static const enter = Curves.easeOutCubic;
@@ -175,6 +187,9 @@ class RfSpace {
   static const lg = 16.0;
   static const xl = 20.0;
   static const xxl = 24.0;
+
+  /// Side margin of every page and sheet.
+  static const page = 16.0;
 }
 
 /// Type scale — sizes/weights the screens already converge on, named.
@@ -186,5 +201,11 @@ class RfType {
   static const label = TextStyle(color: RfColors.textPrimary, fontSize: 14, fontWeight: FontWeight.w600);
   static const body = TextStyle(color: RfColors.textPrimary, fontSize: 14);
   static const caption = TextStyle(color: RfColors.textSecondary, fontSize: 12, height: 1.3);
+
+  /// Smallest text in the app — tags and badges. Nothing goes below 11.
+  static const tag = TextStyle(color: RfColors.textPrimary, fontSize: 11, fontWeight: FontWeight.w700, letterSpacing: 0.3, height: 1.2);
+
+  /// Small heading above a group ("Photos", "Video").
+  static const section = TextStyle(color: RfColors.textSecondary, fontSize: 13, fontWeight: FontWeight.w600);
   static const mono = TextStyle(color: RfColors.textPrimary, fontSize: 12, fontFamily: 'monospace');
 }

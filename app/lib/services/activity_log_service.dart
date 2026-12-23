@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
@@ -18,6 +19,30 @@ class ActivityLogService {
 
   static const _logDirName = 'RepairFully/logs';
   static const retentionDays = 60;
+
+  /// Longest value written for one field.
+  static const maxValueLength = 300;
+
+  /// How long one append may take before the next one is let through, and how
+  /// long [log] keeps its caller waiting: a save waits for its line, and a
+  /// card that hangs must never hold that save up.
+  @visibleForTesting
+  static Duration writeTimeout = const Duration(seconds: 3);
+  @visibleForTesting
+  static Duration callerPatience = const Duration(seconds: 4);
+
+  /// The last queued append. Lines go in one after another: two appends running
+  /// at once both start at the same end of the file, and one line overwrites
+  /// the other.
+  static Future<void>? _tail;
+
+  static bool _pruned = false;
+
+  static final _written = StreamController<String>.broadcast();
+
+  /// The event of every line, once it is in the file: for a screen that counts
+  /// from the log and has to notice what is finished behind it.
+  static Stream<String> get written => _written.stream;
 
   static String? _sessionId;
 
@@ -42,6 +67,16 @@ class ActivityLogService {
   /// Forget the run's id (tests only).
   @visibleForTesting
   static void resetSessionForTest() => _sessionId = null;
+
+  /// Forget the queue and that old files were pruned, as on a fresh app start
+  /// (tests only).
+  @visibleForTesting
+  static void resetForTest() {
+    _tail = null;
+    _pruned = false;
+    writeTimeout = const Duration(seconds: 3);
+    callerPatience = const Duration(seconds: 4);
+  }
 
   static Future<Directory> _logsDir() async {
     final base = await getApplicationDocumentsDirectory();
@@ -85,21 +120,30 @@ class ActivityLogService {
         '${now.minute.toString().padLeft(2, '0')}:'
         '${now.second.toString().padLeft(2, '0')}';
 
-    final parts = <String>[
+    String? field(String key, String? value) {
+      final clean = value == null ? '' : _clean(value);
+      return clean.isEmpty ? null : '$key=$clean';
+    }
+
+    final parts = <String?>[
       ts,
-      if (mode != null) mode.name.toUpperCase(),
-      if (orderId != null && orderId.isNotEmpty) 'order=$orderId',
-      if (awb != null && awb.isNotEmpty) 'awb=$awb',
-      'event=$event',
-      if (qc != null && qc.isNotEmpty) 'qc=$qc',
-      if (qcSub != null && qcSub.isNotEmpty) 'qc_sub=$qcSub',
-      if (extra != null)
-        ...extra.entries
-            .where((e) => e.value.isNotEmpty)
-            .map((e) => '${e.key}=${e.value}'),
-      if (session != null && session.isNotEmpty) 'session=$session',
+      mode?.name.toUpperCase(),
+      field('order', orderId),
+      field('awb', awb),
+      'event=${_clean(event)}',
+      field('qc', qc),
+      field('qc_sub', qcSub),
+      for (final e in (extra ?? const <String, String>{}).entries) field(e.key, e.value),
+      field('session', session),
     ];
-    return parts.join(' | ');
+    return parts.nonNulls.join(' | ');
+  }
+
+  // One event is one line of " | " separated fields: an error text with line
+  // breaks or pipes would turn into junk lines and swallow the fields after it.
+  static String _clean(String value) {
+    final s = value.replaceAll(RegExp(r'[\r\n\u2028\u2029]+'), ' ').replaceAll('|', '/').trim();
+    return s.length <= maxValueLength ? s : '${s.substring(0, maxValueLength - 1)}…';
   }
 
   /// Append one activity line. Fire-and-forget — never throws to callers.
@@ -139,16 +183,36 @@ class ActivityLogService {
         extra: extra,
         session: sessionId,
       )}\n';
-      final dir = await _logsDir();
-      final file = File('${dir.path}/${_fileNameFor(now)}');
-      await file.writeAsString(line, mode: FileMode.append, flush: true);
-
-      // Best-effort prune — ignore failures.
-      // ignore: unawaited_futures
-      _pruneOlderThan(retentionDays);
+      // In the root zone: the queue outlives whoever called, and its time
+      // limits are real ones (a widget test's fake clock must not own them).
+      return Zone.root.run<Future<void>>(() {
+        final write = _tail = _append(_tail, now, line, event);
+        return write.timeout(callerPatience, onTimeout: () {});
+      });
     } catch (e, st) {
       debugPrint('ActivityLogService: write failed: $e\n$st');
     }
+  }
+
+  /// Never fails, so the queue behind it keeps moving.
+  static Future<void> _append(Future<void>? previous, DateTime at, String line, String event) async {
+    if (previous != null) await previous;
+    try {
+      await _write(at, line).timeout(writeTimeout);
+      _written.add(event);
+      if (!_pruned) {
+        _pruned = true;
+        unawaited(_pruneOlderThan(retentionDays));
+      }
+    } catch (e, st) {
+      debugPrint('ActivityLogService: write failed: $e\n$st');
+    }
+  }
+
+  static Future<void> _write(DateTime at, String line) async {
+    final dir = await _logsDir();
+    final file = File('${dir.path}/${_fileNameFor(at)}');
+    await file.writeAsString(line, mode: FileMode.append, flush: true);
   }
 
   static Future<void> _pruneOlderThan(int days) async {
@@ -210,7 +274,9 @@ class ActivityLogService {
       if (!await file.exists()) return '';
       // await: a read that fails (file pruned mid-read) must land in the catch
       // below and give '', not escape to the caller as an unhandled error.
-      return await file.readAsString();
+      // A line cut in the middle of a character (app killed while writing) must
+      // not hide the whole day.
+      return utf8.decode(await file.readAsBytes(), allowMalformed: true);
     } catch (e) {
       debugPrint('ActivityLogService: readDay failed: $e');
       return '';

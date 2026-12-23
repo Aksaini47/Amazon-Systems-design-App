@@ -88,6 +88,19 @@ final _standardReturnAwb = RegExp(r'^\d{12}$');
 bool awbAllowsSave(CaptureMode mode, String awb) =>
     mode != CaptureMode.rt || awb.trim().isEmpty || isValidReturnAwb(awb);
 
+/// The product's own codes, FNSKU (`X00...`) and ASIN (`B0...`). Their barcode
+/// is on the item or its bag, and 10 letters and digits also fit Trackon.
+bool isAmazonProductCode(String value) => _productCode.hasMatch(value.trim());
+
+final _productCode = RegExp(r'^(X0|B0)[A-Z0-9]{8}$');
+
+/// Reads like an Indian mobile number: 10 digits starting 6-9, also with 0 or
+/// 91 in front. Labels print the customer's one, and it fits several couriers'
+/// AWB formats, so such a read has to be looked at before it is saved.
+bool looksLikePhoneNumber(String value) => _phoneNumber.hasMatch(value.trim());
+
+final _phoneNumber = RegExp(r'^(0|91)?[6-9]\d{9}$');
+
 class CarrierPattern {
   /// Display name shown to the user.
   final String name;
@@ -129,6 +142,13 @@ class AwbClassification {
     required this.confidence,
     this.ocrFixes = 0,
   });
+
+  /// Letters and digits that fit only Trackon's catch-all pattern: a sort code
+  /// or a product code as easily as an AWB. All-digit values are not meant,
+  /// real 9-10 digit AWBs land on Trackon too. [hint] is the courier named on
+  /// the label, if one was read.
+  bool isLooseMatch({CarrierPattern? hint}) =>
+      carrier.name == 'Trackon' && hint?.name != 'Trackon' && value.contains(RegExp(r'[A-Z]'));
 }
 
 /// One OCR token after look-alike repair — see [CarrierPatterns.repairOcrToken].
@@ -282,6 +302,8 @@ class CarrierPatterns {
     return best;
   }
 
+  static const _minAwbDigits = 6;
+
   /// Rank bonus for a `prefer`red candidate — larger than any confidence gap.
   static const _preferBonus = 2.0;
 
@@ -309,6 +331,7 @@ class CarrierPatterns {
       final clean = v.trim();
       if (clean.isEmpty) continue;
       if (scannedOrderId(clean) != null) continue;  // skip Order ID barcodes (Amazon or website, any dress)
+      if (isAmazonProductCode(clean)) continue;
       if (accept != null && !accept(clean)) continue;
       final bonus = (prefer != null && prefer(clean)) ? _preferBonus : 0.0;
       // Score every carrier that matches this value
@@ -332,6 +355,9 @@ class CarrierPatterns {
   /// Fallback path: scan free-form OCR text for any AWB-shaped substring
   /// (when no barcode was successfully decoded). Returns the best match
   /// or null. [accept] filters candidates as in [pickAwbFromBarcodes].
+  ///
+  /// Words are skipped ('DELHIVERY' fits Trackon's pattern): every courier's
+  /// AWB has at least [_minAwbDigits] digits.
   ///
   /// A token that fits no format as read gets one more chance through
   /// [repairOcrToken] (O/0, I/1, S/5 ... swapped by position); the result
@@ -360,6 +386,7 @@ class CarrierPatterns {
         clean = repaired.value;
         fixes = repaired.fixes;
       }
+      if (clean.replaceAll(RegExp(r'\D'), '').length < _minAwbDigits || isAmazonProductCode(clean)) continue;
       final bonus = (prefer != null && prefer(clean)) ? _preferBonus : 0.0;
       for (final c in all) {
         if (!c.matchesValue(clean)) continue;

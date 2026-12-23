@@ -1,3 +1,5 @@
+import '../services/file_naming_service.dart';
+
 /// Groups the loose files of the Drafts folder into "sessions": one entry per
 /// recorded video, with the photos that belong to it.
 ///
@@ -10,15 +12,19 @@
 /// therefore became ONE card showing ONE video; the others were still on disk
 /// but invisible until the visible one was deleted or completed.
 ///
-/// Now **every video is its own session**. Photos are attached to a video by
-/// the order the app takes them in:
+/// Now **every video is its own session**, and since 2026-12-23 every file of a
+/// parcel carries the parcel's tag in its name
+/// ([FileNamingService.parcelTagOf]), so photos and video are matched exactly.
+///
+/// Files from before that are matched by the order the app takes them in:
 ///  - PK: the front/back photos are taken BEFORE the recording starts, so a PK
 ///    photo belongs to the next video saved after it;
 ///  - RT: the claim photos are taken AFTER the video stops, so an RT photo
 ///    belongs to the last video saved before it;
-/// each falling back to the other side when there is none, and never farther
-/// than [draftPhotoWindow]. A photo with no video in reach forms a photo-only
-/// session with the other such photos taken close together.
+/// each falling back to the other side when there is none — but only to a video
+/// that has no photo of that side yet, or it is another parcel's — and never
+/// farther than [draftPhotoWindow]. A photo with no video in reach forms a
+/// photo-only session with the other such photos taken close together.
 ///
 /// Session map (same shape the gallery always used):
 ///   sessionId   - unique key (mode + time of the video / first photo)
@@ -28,7 +34,8 @@
 ///   draftPaths  - `List<String>` of ALL the session's files (delete-all)
 ///   modifiedAt  - ISO time of the newest file
 ///   sizeBytes   - sum of the file sizes
-///   hasRecovered- true if any file name starts with RECOVERED_
+///   hasRecovered- true if the video was recovered after a crash
+///   videoBroken - true if that crash cut the video off: it plays nowhere
 List<Map<String, dynamic>> groupDraftSessions(List<Map<String, dynamic>> drafts) {
   if (drafts.isEmpty) return [];
 
@@ -50,18 +57,43 @@ List<Map<String, dynamic>> groupDraftSessions(List<Map<String, dynamic>> drafts)
 
   // 1. Every video anchors a session of its own.
   final videosByMode = <String, List<_Session>>{};
+  final videoByTag = <String, _Session>{};
   for (final f in files.where((f) => f.isVideo)) {
     final s = _Session(uniqueId(f.mode, f.ms), f.mode)..add(f);
     sessions.add(s);
-    (videosByMode[f.mode] ??= []).add(s);
+    if (f.tag != null) {
+      videoByTag[f.tag!] = s;
+    } else {
+      (videosByMode[f.mode] ??= []).add(s);
+    }
   }
 
-  // 2. Photos join the video they were taken for.
-  final loose = <_DraftFile>[];
+  // 2. Photos join the video they were taken for: by tag, else by time.
+  final taggedLoose = <String, _Session>{};
+  final undecided = <_DraftFile>[];
   for (final f in files.where((f) => !f.isVideo)) {
-    final videos = videosByMode[f.mode] ?? const <_Session>[];
-    final home = _videoFor(f, videos);
+    final tag = f.tag;
+    if (tag != null) {
+      final home = videoByTag[tag] ??
+          (taggedLoose[tag] ??= () {
+            final s = _Session(uniqueId(f.mode, f.ms), f.mode);
+            sessions.add(s);
+            return s;
+          }());
+      home.add(f);
+      continue;
+    }
+    final home = _nearest(f, videosByMode[f.mode], ownDirection: true);
     if (home != null) {
+      home.add(f);
+    } else {
+      undecided.add(f);
+    }
+  }
+  final loose = <_DraftFile>[];
+  for (final f in undecided) {
+    final home = _nearest(f, videosByMode[f.mode], ownDirection: false);
+    if (home != null && !home.sides.contains(f.side)) {
       home.add(f);
     } else {
       loose.add(f);
@@ -88,23 +120,18 @@ List<Map<String, dynamic>> groupDraftSessions(List<Map<String, dynamic>> drafts)
 /// the length of the recording, so this is generous).
 const draftPhotoWindow = Duration(minutes: 10);
 
-/// The video a photo belongs to (see [groupDraftSessions]), or null.
-_Session? _videoFor(_DraftFile photo, List<_Session> videos) {
-  final window = draftPhotoWindow.inMilliseconds;
-  _Session? before; // the latest video saved at or before the photo
-  _Session? after; // the earliest video saved at or after it
-  for (final v in videos) {
-    if (v.videoMs <= photo.ms) before = v;
-    if (v.videoMs >= photo.ms && after == null) after = v;
+/// The closest video in the direction [photo]'s own video must be
+/// ([ownDirection]) or in the other one; null when it is too far away.
+_Session? _nearest(_DraftFile photo, List<_Session>? videos, {required bool ownDirection}) {
+  // PK photos come before their video, RT photos after it.
+  final wantLater = (photo.mode != 'RT') == ownDirection;
+  _Session? best;
+  for (final v in videos ?? const <_Session>[]) {
+    final gap = wantLater ? v.videoMs - photo.ms : photo.ms - v.videoMs;
+    if (gap < 0 || gap > draftPhotoWindow.inMilliseconds) continue;
+    if (best == null || gap < (best.videoMs - photo.ms).abs()) best = v;
   }
-  bool near(_Session? v) => v != null && (v.videoMs - photo.ms).abs() <= window;
-
-  // PK photos come first, RT photos after the video.
-  final first = photo.mode == 'RT' ? before : after;
-  final second = photo.mode == 'RT' ? after : before;
-  if (near(first)) return first;
-  if (near(second)) return second;
-  return null;
+  return best;
 }
 
 class _DraftFile {
@@ -114,9 +141,13 @@ class _DraftFile {
   final bool isVideo;
   final int ms;
 
+  /// The parcel it belongs to; null for files from before the tags.
+  final String? tag;
+
   _DraftFile(this.raw)
       : name = raw['fileName'] as String,
         mode = _modeOf(raw['fileName'] as String),
+        tag = FileNamingService.parcelTagOf(raw['fileName'] as String),
         isVideo = (raw['kind'] as String) == 'video',
         ms = DateTime.parse(raw['modifiedAt'] as String).millisecondsSinceEpoch;
 
@@ -126,6 +157,8 @@ class _DraftFile {
     // RECOVERED_<time>_<id>.mp4 carries no mode.
     return 'UNKNOWN';
   }
+
+  String? get side => FileNamingService.draftPhotoSide(name)?.name;
 }
 
 class _Session {
@@ -134,6 +167,7 @@ class _Session {
   String? videoPath;
   final List<String> photos = [];
   final List<String> all = [];
+  final Set<String?> sides = {};
   int size = 0;
   int lastMs = 0;
 
@@ -141,18 +175,21 @@ class _Session {
   /// not this).
   int videoMs = 0;
   bool recovered = false;
+  bool videoBroken = false;
 
   _Session(this.id, this.mode);
 
   void add(_DraftFile f) {
     all.add(f.raw['path'] as String);
     size += f.raw['sizeBytes'] as int;
-    if (f.name.startsWith('RECOVERED_')) recovered = true;
+    if (FileNamingService.isRecovered(f.name)) recovered = true;
     if (f.isVideo) {
       videoPath = f.raw['path'] as String;
       videoMs = f.ms;
+      videoBroken = f.raw['broken'] == true;
     } else {
       photos.add(f.raw['path'] as String);
+      sides.add(f.side);
     }
     if (f.ms > lastMs) lastMs = f.ms;
   }
@@ -165,6 +202,7 @@ class _Session {
         'draftPaths': all,
         'sizeBytes': size,
         'hasRecovered': recovered,
+        'videoBroken': videoBroken,
         'modifiedAt': DateTime.fromMillisecondsSinceEpoch(lastMs).toIso8601String(),
       };
 }

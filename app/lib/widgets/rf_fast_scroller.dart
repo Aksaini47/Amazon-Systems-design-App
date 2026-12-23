@@ -212,7 +212,6 @@ class _RfFastScrollerState extends State<RfFastScroller> {
                 // Fully opaque: the bubble sits over text, which must not
                 // ghost through it.
                 strength: 1,
-                shadow: true,
                 padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 9),
                 child: Text(
                   _label,

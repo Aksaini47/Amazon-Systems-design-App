@@ -6,9 +6,9 @@ import 'home_screen.dart';
 import 'trial_expired_screen.dart';
 
 /// Root widget for the demo flavor (main_demo.dart's MaterialApp.home).
-/// Runs the trial check-in once at boot, then either lets the user into the
-/// real app or hard-locks them behind TrialExpiredScreen. See
-/// TrialService for the full design/rationale.
+/// Runs the trial check-in at boot (and again on "Try again"), then either
+/// lets the user into the real app or hard-locks them behind
+/// TrialExpiredScreen. See TrialService for the full design/rationale.
 class TrialGate extends StatefulWidget {
   const TrialGate({super.key});
 
@@ -17,12 +17,18 @@ class TrialGate extends StatefulWidget {
 }
 
 class _TrialGateState extends State<TrialGate> {
-  late final Future<TrialStatus> _future;
+  late Future<TrialStatus> _future;
 
   @override
   void initState() {
     super.initState();
     _future = TrialService.checkIn();
+  }
+
+  void _retry() {
+    setState(() {
+      _future = TrialService.checkIn();
+    });
   }
 
   @override
@@ -33,14 +39,21 @@ class _TrialGateState extends State<TrialGate> {
         if (snapshot.connectionState != ConnectionState.done || !snapshot.hasData) {
           return const RfGlassScaffold(
             body: Center(
-              child: CircularProgressIndicator(color: RfColors.action),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  CircularProgressIndicator(color: RfColors.action),
+                  SizedBox(height: RfSpace.lg),
+                  Text('Checking your trial…', style: RfType.caption),
+                ],
+              ),
             ),
           );
         }
 
         final status = snapshot.data!;
         if (status.blocked) {
-          return TrialExpiredScreen(reason: status.reason);
+          return TrialExpiredScreen(reason: status.reason, onRetry: _retry);
         }
         return const HomeScreen();
       },

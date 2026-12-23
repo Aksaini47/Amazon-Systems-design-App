@@ -79,6 +79,21 @@ void main() {
     test('auto-save reasons are put in plain language', () {
       expect(say('2026-11-09 10:00:00 | PK | event=auto_save_blocked | reason=awb_missing | source=live').detail,
           'the AWB was not read yet');
+      // Everything the label screen can answer (labelAutoSaveBlocker).
+      for (final reason in [
+        'setting_off', 'order_id_invalid', 'awb_missing', 'awb_needs_review', 'awb_not_12_digits', 'order_id_conflict',
+        'duplicate', 'after_rescan', 'remarks_typed', 'field_in_use', 'orders_loading', 'orders_unknown', //
+      ]) {
+        final detail = say('2026-11-09 10:00:00 | PK | event=auto_save_blocked | reason=$reason').detail;
+        expect(detail, isNot(reason.replaceAll('_', ' ')), reason: reason);
+      }
+    });
+
+    test('an error nobody caught is shown with the place in the code', () {
+      final info = say('2026-11-09 10:00:00 | event=app_error | error=Null check operator | at=screens/home_screen.dart:12:3');
+      expect(info.severity, ActivitySeverity.error);
+      expect(info.detail, 'Null check operator · screens/home_screen.dart:12:3');
+      expect(say('2026-11-09 10:00:00 | event=app_error | error=Null check operator').detail, 'Null check operator');
     });
 
     test('an unknown event is made readable, not dropped', () {
@@ -184,7 +199,7 @@ void main() {
         '2026-11-09 12:00:05 | PK | event=video_start',
         '2026-11-09 12:00:41 | PK | event=draft_saved | size=1 | salvaged=false',
       ]);
-      expect(m.orderCount, 2);
+      expect(m.orderCount, 1, reason: 'the take without an Order ID is not a parcel yet');
       expect(m.count(ActivityOutcome.saved), 1);
       expect(m.count(ActivityOutcome.draft), 1);
       expect(m.problemCount, 0);
@@ -245,5 +260,288 @@ void main() {
       expect(filterRawLines(rtSession, 'photo_saved'), hasLength(4));
       expect(filterRawLines(rtSession, ''), rtSession);
     });
+  });
+
+  /// One line of 9 Nov. [fields] are the named fields after the mode.
+  String at(String time, String event, {String mode = 'PK', String? order, String extra = ''}) =>
+      '2026-11-09 $time |${mode.isEmpty ? '' : ' $mode |'}${order == null ? '' : ' order=$order |'} event=$event${extra.isEmpty ? '' : ' | $extra'}';
+
+  const a = '111-1111111-1111111';
+  const b = '222-2222222-2222222';
+  ActivityDayModel dayOf(List<String> lines) => groupActivityDay(day, lines);
+  List<String> names(ActivityGroup g) => [for (final e in g.events) e.event];
+
+  group('one parcel, one card', () {
+    test('the reset after the previous parcel does not start the next card', () {
+      final m = dayOf([
+        at('10:00:00', 'shipment_saved', order: a),
+        at('10:00:02', 'capture_reset'),
+        at('14:00:00', 'camera_ready'),
+        at('16:00:00', 'video_start'),
+        at('16:01:00', 'shipment_saved', order: b),
+      ]);
+      expect(m.groups.first.start, DateTime(2026, 11, 9, 16));
+      expect(names(m.system!), ['capture_reset', 'camera_ready']);
+    });
+
+    test('camera start-up just before a take belongs to it, an earlier failure does not', () {
+      final m = dayOf([
+        at('10:00:00', 'camera_init_failed', extra: 'error=busy'),
+        at('10:00:30', 'camera_ready'),
+        at('10:00:40', 'video_start'),
+      ]);
+      expect(names(m.groups.single), ['camera_ready', 'video_start']);
+      expect(m.system!.problemText, 'Camera could not start');
+    });
+
+    test('packing photos taken before the video are on the same card', () {
+      final m = dayOf([
+        at('10:00:00', 'photo_saved', extra: 'type=front'),
+        at('10:00:20', 'photo_saved', extra: 'type=back'),
+        at('10:00:40', 'video_start'),
+        at('10:01:40', 'shipment_saved', order: a),
+      ]);
+      expect(m.groups.single.photoCount, 2);
+      expect(m.groups.single.orderId, a);
+    });
+
+    test('an ID the scanner read but did not save does not name the card', () {
+      final m = dayOf([
+        at('10:00:00', 'video_start', mode: 'RT'),
+        at('10:01:00', 'auto_save_blocked', mode: 'RT', order: a),
+        at('10:01:30', 'shipment_saved', mode: 'RT', order: b),
+      ]);
+      expect(m.groups.single.orderId, b);
+      expect(m.orderCount, 1);
+    });
+
+    test('a take left open when the app closed gets no Order ID from the next run', () {
+      final m = dayOf([
+        at('10:00:00', 'video_start'),
+        at('10:05:00', 'app_open', mode: ''),
+        at('10:06:00', 'barcode_saved', order: a),
+      ]);
+      expect(m.groups, hasLength(2));
+      expect(m.groups.last.orderId, isNull);
+      expect(m.groups.last.outcome, ActivityOutcome.incomplete);
+    });
+
+    test('a draft finished later is one card with its recording', () {
+      final m = dayOf([
+        at('10:00:00', 'video_start'),
+        at('10:00:40', 'video_stop', extra: 'duration_sec=40'),
+        at('10:00:42', 'draft_saved', extra: 'size=9'),
+        at('10:00:45', 'draft_retained'),
+        at('11:00:00', 'meta_written', order: a),
+        at('11:00:01', 'draft_promoted', order: a, extra: 'draft=PK_DRAFT_2026-11-09_10-00-41_ab.mp4'),
+      ]);
+      expect(m.groups.single.orderId, a);
+      expect(m.groups.single.outcome, ActivityOutcome.saved);
+      expect(m.groups.single.videoLength, '40 s');
+    });
+
+    test('promoting a draft does not claim another recording that is open', () {
+      final m = dayOf([
+        at('10:00:00', 'video_start'),
+        at('10:00:42', 'draft_saved', extra: 'draft=one.mp4'),
+        at('10:00:45', 'draft_retained'),
+        at('10:30:00', 'video_start'),
+        at('10:31:00', 'draft_promoted', order: a, extra: 'draft=one.mp4'),
+      ]);
+      expect(m.groups, hasLength(2));
+      expect(m.groups.firstWhere((g) => g.orderId == null).outcome, ActivityOutcome.incomplete);
+      expect(names(m.groups.firstWhere((g) => g.orderId == a)), contains('draft_saved'));
+    });
+
+    test('an order given another ID keeps its story under the new one', () {
+      final m = dayOf([
+        at('10:00:00', 'video_start'),
+        at('10:01:00', 'shipment_saved', order: a),
+        at('11:00:00', 'meta_written', order: b),
+        at('11:00:01', 'order_metadata_updated', order: b, extra: 'previousId=$a'),
+      ]);
+      expect(m.groups.single.orderId, b);
+      expect(m.groups.single.outcome, ActivityOutcome.saved);
+      expect(m.orderCount, 1);
+    });
+
+    test('an Order ID edit right after a save makes no second card', () {
+      // The camera restarts after every save, so its start-up line is waiting
+      // when the operator goes to the Gallery and corrects the ID.
+      final m = dayOf([
+        at('10:00:00', 'video_start'),
+        at('10:01:00', 'barcode_saved', order: a),
+        at('10:01:02', 'shipment_saved', order: a),
+        at('10:01:02', 'capture_reset'),
+        at('10:01:03', 'camera_ready'),
+        at('10:02:00', 'meta_written', order: b),
+        at('10:02:00', 'order_metadata_updated', order: b, extra: 'previousId=$a'),
+      ]);
+      expect(m.groups.single.orderId, b);
+      expect(m.groups.single.outcome, ActivityOutcome.saved);
+      expect(names(m.system!), ['capture_reset', 'camera_ready']);
+    });
+
+    test('a plain edit stays "edited" and takes no camera lines with it', () {
+      final m = dayOf([
+        at('10:00:00', 'camera_ready'),
+        at('10:00:30', 'meta_written', order: a),
+        at('10:00:30', 'order_metadata_updated', order: a, extra: 'previousId=$a'),
+      ]);
+      expect(m.groups.single.outcome, ActivityOutcome.edited);
+      expect(names(m.groups.single), ['meta_written', 'order_metadata_updated']);
+      expect(m.orderCount, 0);
+    });
+
+    test('a take left mid-recording and finished later is one card', () {
+      final m = dayOf([
+        at('10:00:00', 'video_start'),
+        at('10:00:50', 'video_abandoned', extra: 'kept=true'),
+        at('11:00:00', 'barcode_saved', order: a),
+        at('11:00:01', 'draft_promoted', order: a, extra: 'draft=PK_DRAFT_2026-11-09_10-00-48_ab.mp4'),
+      ]);
+      expect(m.groups.single.orderId, a);
+      expect(names(m.groups.single), ['video_start', 'video_abandoned', 'barcode_saved', 'draft_promoted']);
+    });
+
+    // Back from the capture screen writes no line, so the take still looks open
+    // when the Gallery asks for an Order ID.
+    List<String> leftThenFinished(String draft) => [
+          at('10:00:00', 'video_start', mode: 'RT'),
+          at('10:00:40', 'video_stop', mode: 'RT', extra: 'duration_sec=40'),
+          at('10:00:42', 'draft_saved', mode: 'RT', extra: 'size=9'),
+          at('10:00:50', 'qc_verdict', mode: 'RT', extra: 'qc_label=x'),
+          at('10:05:00', 'barcode_saved', mode: 'RT', order: a),
+          at('10:05:01', 'meta_written', mode: 'RT', order: a),
+          at('10:05:02', 'draft_promoted', mode: 'RT', order: a, extra: 'draft=$draft'),
+        ];
+
+    test('finishing an OLDER draft does not give the take just left its Order ID', () {
+      final m = dayOf(leftThenFinished('RT_DRAFT_2026-11-08_18-00-00_zz.mp4'));
+      final left = m.groups.firstWhere((g) => g.orderId == null);
+      expect(names(left), ['video_start', 'video_stop', 'draft_saved', 'qc_verdict']);
+      expect(left.outcome, ActivityOutcome.draft);
+      final filed = m.groups.firstWhere((g) => g.orderId == a);
+      expect(names(filed), ['barcode_saved', 'meta_written', 'draft_promoted']);
+      expect(m.groups, hasLength(2));
+    });
+
+    test('finishing the take just left keeps it on one card', () {
+      final m = dayOf(leftThenFinished('RT_DRAFT_2026-11-09_10-00-41_ab.mp4'));
+      expect(m.groups.single.orderId, a);
+      expect(m.groups.single.videoLength, '40 s');
+    });
+
+    test('the details file written before the save line makes no second card', () {
+      final m = dayOf([
+        at('10:00:00', 'video_start'),
+        at('10:01:00', 'meta_written', order: a),
+        at('10:01:01', 'shipment_saved', order: a),
+      ]);
+      expect(names(m.groups.single), ['video_start', 'meta_written', 'shipment_saved']);
+    });
+  });
+
+  group('how it ended', () {
+    ActivityGroup only(List<String> lines) => dayOf(lines).groups.single;
+
+    test('a saved order whose details file failed stays saved, with the problem in words', () {
+      final g = only([
+        at('10:00:00', 'barcode_saved', order: a),
+        at('10:00:01', 'meta_failed', order: a, extra: 'error=disk full'),
+        at('10:00:02', 'shipment_saved', order: a),
+      ]);
+      expect(g.outcome, ActivityOutcome.saved);
+      expect(g.problemText, 'Order details not written');
+    });
+
+    test('deleted and saved undo each other: the later one wins', () {
+      final saved = at('10:00:00', 'shipment_saved', order: a);
+      final gone = at('11:00:00', 'order_deleted', order: a);
+      expect(only([saved, gone]).outcome, ActivityOutcome.deleted);
+      expect(only([saved, gone, at('12:00:00', 'shipment_saved', order: a)]).outcome, ActivityOutcome.saved);
+    });
+
+    test('a deleted draft is marked on its own card, not on the open take', () {
+      final m = dayOf([
+        at('10:00:00', 'video_start'),
+        at('10:00:42', 'draft_saved', extra: 'draft=one.mp4'),
+        at('10:00:45', 'draft_retained'),
+        at('10:30:00', 'video_start'),
+        at('10:31:00', 'draft_deleted', extra: 'draft=one.mp4'),
+      ]);
+      expect(m.groups.map((g) => g.outcome), [ActivityOutcome.incomplete, ActivityOutcome.deleted]);
+    });
+
+    test('a take that was thrown away is app activity, not an order', () {
+      final m = dayOf([at('10:00:00', 'video_start'), at('10:00:01', 'video_discarded', extra: 'reason=too_short')]);
+      expect(m.groups, isEmpty);
+      expect(describeActivityEvent(m.system!.events.last).label, 'Too short - not kept');
+    });
+
+    test('leaving mid-recording is a draft, or a problem when the video was lost', () {
+      List<String> left(String kept) => [at('10:00:00', 'video_start'), at('10:00:09', 'video_abandoned', extra: 'kept=$kept')];
+      expect(only(left('true')).outcome, ActivityOutcome.draft);
+      expect(only(left('false')).outcome, ActivityOutcome.problem);
+      expect(only(left('false')).problemText, 'Left before saving - video not kept');
+    });
+
+    test('a camera that will not record is a problem; several are counted', () {
+      expect(only([at('10:00:00', 'record_start_failed')]).outcome, ActivityOutcome.problem);
+      final g = only([
+        at('10:00:00', 'video_start'),
+        at('10:01:00', 'video_stop_timeout'),
+        at('10:01:05', 'video_stop_failed'),
+      ]);
+      expect(g.outcome, ActivityOutcome.problem);
+      expect(g.problemText, 'Recording could not be stopped cleanly (+1 more)');
+    });
+
+    test('the problems filter shows app problems too, and counts each order once', () {
+      final m = dayOf([
+        at('09:00:00', 'camera_init_failed'),
+        at('10:00:00', 'shipment_saved', order: a),
+        at('10:10:00', 'video_start'),
+      ]);
+      final problems = filterActivityDays([m], filter: ActivityFilter.problems).single;
+      expect(problems.groups, isEmpty);
+      expect(problems.system, isNotNull);
+      expect(m.orderCount, 1);
+    });
+  });
+
+  test('the newer events read as plain words', () {
+    ActivityEventInfo say(String event, [String extra = '']) => describeActivityEvent(parseActivityLine(at('10:00:00', event, extra: extra)));
+    const words = {
+      'meta_failed': 'Order details not written',
+      'camera_plugin_healed': 'Stuck camera was reset',
+      'video_start_ok': 'Camera is recording',
+      'video_stop_timeout': 'Camera did not stop in time',
+      'video_abandoned': 'Left before saving - video kept in Drafts',
+      'video_discarded': 'Recording discarded',
+      'record_start_failed': 'Recording did not start',
+      'recording_interrupted': 'App was left while recording',
+      'order_deleted': 'Order deleted',
+      'draft_deleted': 'Draft deleted',
+      'dnd_restored': 'Do Not Disturb switched back',
+    };
+    words.forEach((event, label) => expect(say(event).label, label, reason: event));
+    expect(say('photo_changed', 'side=back | action=moved to front').detail, 'Product back → Product front');
+    expect(say('photo_changed', 'side=front | action=retake').label, 'Retaking photo - Product front');
+    expect(say('photo_failed', 'side=front | where=save').label, 'Photo left in Drafts - Product front');
+    expect(say('photo_changed', 'side=front | action=retake_undone').label, 'Photo from before kept - Product front');
+    expect(say('recording_interrupted', 'seconds=75').detail, '1 min 15 s missing in the video');
+    expect(say('video_stop', 'duration_sec=75').severity, ActivitySeverity.info);
+    expect(say('video_stop', 'duration_sec=75 | by=camera').label, 'Recording ended by itself');
+    expect(say('video_stop', 'duration_sec=75 | by=camera').severity, ActivitySeverity.error);
+    expect(say('orphan_sweep', 'recovered=0 | cache_duplicates_dropped=2').severity, ActivitySeverity.info);
+    final lost = say('orphan_sweep', 'recovered=2 | failed=1');
+    expect(lost.severity, ActivitySeverity.error);
+    expect(lost.detail, '1 not copied, 2 recovered');
+    expect(say('something_new').label, isNotEmpty);
+    final complaint = say('camera_error', 'error=in use by another app');
+    expect(complaint.label, 'Camera reported an error');
+    expect(complaint.detail, 'in use by another app');
+    expect(complaint.severity, ActivitySeverity.warning, reason: 'CameraX gets over most of these by itself');
   });
 }

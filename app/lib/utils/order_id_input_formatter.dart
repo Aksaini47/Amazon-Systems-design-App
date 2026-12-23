@@ -19,18 +19,31 @@ library;
 abstract final class OrderIdFormat {
   static String canonical(String raw) {
     final upper = raw.trim().toUpperCase();
-    if (upper.startsWith('R') || upper.startsWith('F')) return _website(upper);
-    return _amazon(upper);
+    return _isWebsite(upper) ? _website(upper) : _amazon(upper);
+  }
+
+  /// How many digits [raw] holds, and how many a full id of its kind has.
+  static ({int has, int full}) digitCount(String raw) => (
+        has: _digitsOf(raw).length,
+        full: _isWebsite(raw.trim().toUpperCase()) ? 10 : 17,
+      );
+
+  /// More digits than an id has: one was typed or heard twice. [canonical]
+  /// drops the last ones, which can leave a wrong id that looks right - so a
+  /// field that holds such a text must say so instead of tidying it.
+  static bool tooLong(String raw) {
+    final d = digitCount(raw);
+    return d.has > d.full;
   }
 
   /// An Order ID as it is STORED (folder, file names, meta.json): a typed or
   /// dictated one with spaces / dots / underscores between its digits
-  /// ("17190 8611 505 15510") is put into its real shape
-  /// (`171-9086115-0515510`). Anything else - an AWB used as the order name,
+  /// ("17142 0735 806 19420") is put into its real shape
+  /// (`171-4207358-0619420`). Anything else - an AWB used as the order name,
   /// an unusual id - is returned as typed (trimmed), so nothing is guessed.
   ///
   /// Without this a spoken id was stored with underscores
-  /// (`17190_8611_505_15510-RT`), no system could match the folder to its
+  /// (`17142_0735_806_19420-RT`), no system could match the folder to its
   /// order, and the claim was missed (2026-12-21).
   static String clean(String raw) {
     final t = raw.trim();
@@ -42,6 +55,8 @@ abstract final class OrderIdFormat {
     if (website != null && _digitsOf(website.group(1)!).length == 10) return _website(t.toUpperCase());
     return t;
   }
+
+  static bool _isWebsite(String upper) => upper.startsWith('R') || upper.startsWith('F');
 
   static String _website(String upper) {
     final digits = _digitsOf(upper);

@@ -130,5 +130,13 @@ void main() {
       expect(await CameraSettingsService.getCaptureCountdownForMode(pk), 3);
       expect(await CameraSettingsService.getMicDefaultForMode(rt), isFalse);
     });
+
+    test('restore defaults keeps the storage folder and asks about Do Not Disturb again', () async {
+      SharedPreferences.setMockInitialValues({'storage_path': '/sdcard/Mine', 'dnd_prompt_skipped': true});
+      await CameraSettingsService.restoreDefaults();
+      final prefs = await SharedPreferences.getInstance();
+      expect(await CameraSettingsService.getStoragePath(), '/sdcard/Mine');
+      expect(prefs.getBool('dnd_prompt_skipped'), isNull);
+    });
   });
 }

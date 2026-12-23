@@ -76,6 +76,15 @@ class TrialService {
   static const _offlineGrace = Duration(hours: 72);
   static const _defaultTrialDays = 30;
 
+  /// How far the phone clock may sit before the last check-in and still count
+  /// as a normal correction. Further back, the date was set back to keep the
+  /// offline grace open.
+  static const _clockTolerance = Duration(minutes: 15);
+
+  /// On a very weak network a server call can wait forever; after this the
+  /// cached result decides.
+  static const _serverTimeout = Duration(seconds: 12);
+
   /// Runs the full check-in: device anchor -> Firestore create/update ->
   /// Remote Config -> blocked/allowed decision. Never throws — falls back
   /// to the cached last-known result (then fails closed) on any error.
@@ -98,21 +107,25 @@ class TrialService {
 
       final docRef =
           FirebaseFirestore.instance.collection(_collection).doc(androidId);
-      final existing =
-          await docRef.get(const GetOptions(source: Source.server));
+      final existing = await docRef
+          .get(const GetOptions(source: Source.server))
+          .timeout(_serverTimeout);
 
       if (!existing.exists) {
         await docRef.set({
           'installedAt': FieldValue.serverTimestamp(),
           'lastSeenAt': FieldValue.serverTimestamp(),
           ...await _deviceLabel(),
-        });
+        }).timeout(_serverTimeout);
       } else {
-        await docRef.update({'lastSeenAt': FieldValue.serverTimestamp()});
+        await docRef
+            .update({'lastSeenAt': FieldValue.serverTimestamp()})
+            .timeout(_serverTimeout);
       }
 
-      final resolved =
-          await docRef.get(const GetOptions(source: Source.server));
+      final resolved = await docRef
+          .get(const GetOptions(source: Source.server))
+          .timeout(_serverTimeout);
       final data = resolved.data();
       final installedAt = (data?['installedAt'] as Timestamp?)?.toDate();
       final lastSeenAt = (data?['lastSeenAt'] as Timestamp?)?.toDate();
@@ -231,7 +244,8 @@ class TrialService {
       }
 
       final cacheWrittenAt = DateTime.fromMillisecondsSinceEpoch(cacheWrittenAtMs);
-      final withinGrace = DateTime.now().difference(cacheWrittenAt) <= _offlineGrace;
+      final since = DateTime.now().difference(cacheWrittenAt);
+      final withinGrace = since <= _offlineGrace && since >= -_clockTolerance;
       final cachedBlocked = prefs.getBool(_kCachedBlocked) ?? true;
 
       if (!withinGrace) {

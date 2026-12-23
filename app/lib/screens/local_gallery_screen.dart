@@ -1,2468 +1,570 @@
 import 'dart:async';
-import 'dart:io';
+
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
-import 'package:intl/intl.dart';
+
 import '../models/capture_session.dart';
-import '../services/awb_classifier.dart';
-import '../services/draft_save_service.dart';
-import '../services/file_naming_service.dart';
 import '../services/local_storage_service.dart';
-import '../utils/debug_session_log.dart';
-import '../utils/draft_sessions.dart';
-import '../utils/order_id_input_formatter.dart';
-import '../utils/order_id_matcher.dart';
 import '../theme/rf_colors.dart';
 import '../theme/rf_glass.dart';
 import '../widgets/rf_button.dart';
-import '../widgets/rf_sheet_body.dart';
-import '../widgets/rf_video_player.dart';
-import 'barcode_save_popup.dart';
-import 'photo_capture_screen.dart';
-import 'verdict_bottom_sheet.dart';
+import '../widgets/rf_feedback.dart';
+import 'gallery/draft_detail_screen.dart';
+import 'gallery/gallery_items.dart';
+import 'gallery/gallery_widgets.dart';
+import 'gallery/order_detail_screen.dart';
 
-/// Local Gallery — browses videos and photos saved on this device.
-/// Two tabs: Orders (completed sessions) and Drafts (videos saved on stop
-/// before a save flow was completed — includes crash-recovered videos).
+enum _Filter {
+  all('All'),
+  pk('PK'),
+  rt('RT'),
+  claims('Claims');
+
+  final String label;
+  const _Filter(this.label);
+
+  bool allows(SavedOrder order) => switch (this) {
+        all => true,
+        pk => order.mode == CaptureMode.pk,
+        rt => order.mode == CaptureMode.rt,
+        claims => order.isClaim,
+      };
+}
+
+/// The videos and photos saved on this phone. Two tabs: Orders (finished) and
+/// Drafts (recordings not filed under an order yet, and videos recovered after
+/// a crash).
 class LocalGalleryScreen extends StatefulWidget {
-  const LocalGalleryScreen({super.key});
+  /// Opens on the Drafts tab (Home's "N drafts to finish").
+  final bool startOnDrafts;
+
+  const LocalGalleryScreen({super.key, this.startOnDrafts = false});
 
   @override
   State<LocalGalleryScreen> createState() => _LocalGalleryScreenState();
 }
 
 class _LocalGalleryScreenState extends State<LocalGalleryScreen> with SingleTickerProviderStateMixin {
-  late TabController _tabs;
-  final ScrollController _ordersScrollCtrl = ScrollController();
-  final ScrollController _draftsScrollCtrl = ScrollController();
-  List<Map<String, dynamic>> _orders = [];
-  List<Map<String, dynamic>> _drafts = [];
-  // Drafts grouped by session (mode + time proximity). Each entry is a map:
-  //   sessionId, mode ('PK'|'RT'), videoPath, photoPaths, draftPaths,
-  //   modifiedAt, sizeBytes, hasRecovered
-  List<Map<String, dynamic>> _draftSessions = [];
-  bool _loading = true;
   final _storage = LocalStorageService();
+  late final TabController _tabs;
+  final _search = TextEditingController();
+  _Filter _filter = _Filter.all;
 
-  // ─── Multi-select state ──────────────────────────────────────────────
-  bool _selectionMode = false;
-  final Set<String> _selectedOrders = {};  // by orderId
-  // Draft selection is now per-session — key = sessionId
-  final Set<String> _selectedDrafts = {};
+  /// Null until they were read once.
+  List<SavedOrder>? _orders;
+  List<DraftSession>? _drafts;
+  bool _ordersFailed = false;
+  bool _draftsFailed = false;
 
-  int get _selectedCount =>
-      _tabs.index == 0 ? _selectedOrders.length : _selectedDrafts.length;
+  /// Reading the storage; what is on screen stays there meanwhile.
+  bool _loading = false;
+
+  /// Number of the latest reload: an older one that ends later is ignored.
+  int _run = 0;
+
+  bool _selecting = false;
+  bool _deleting = false;
+
+  /// What is ticked, per tab. Only what is also on screen counts: nothing that
+  /// a search hides is ever deleted.
+  final _pickedOrderKeys = <String>{};
+  final _pickedDraftIds = <String>{};
+
+  bool get _onDrafts => _tabs.index == 1;
+
+  List<SavedOrder> get _shownOrders => [
+        for (final o in _orders ?? const <SavedOrder>[])
+          if (_filter.allows(o) && o.matches(_search.text)) o,
+      ];
 
   @override
   void initState() {
     super.initState();
-    _tabs = TabController(length: 2, vsync: this);
-    _tabs.addListener(_onTabChange);
-    _reload();
-  }
-
-  void _onTabChange() {
-    // When tab changes during selection mode, clear the OTHER tab's selection
-    // so only one tab's items are ever in the active selection set.
-    if (_selectionMode) setState(() {});
-  }
-
-  // ─── Selection mode helpers ──────────────────────────────────────────
-
-  void _enterSelectionMode() {
-    setState(() => _selectionMode = true);
-  }
-
-  void _exitSelectionMode() {
-    setState(() {
-      _selectionMode = false;
-      _selectedOrders.clear();
-      _selectedDrafts.clear();
-    });
-  }
-
-  void _toggleSelectOrder(String orderId) {
-    setState(() {
-      if (_selectedOrders.contains(orderId)) {
-        _selectedOrders.remove(orderId);
-      } else {
-        _selectedOrders.add(orderId);
-      }
-    });
-  }
-
-  void _toggleSelectDraft(String sessionId) {
-    setState(() {
-      if (_selectedDrafts.contains(sessionId)) {
-        _selectedDrafts.remove(sessionId);
-      } else {
-        _selectedDrafts.add(sessionId);
-      }
-    });
-  }
-
-  void _selectAll() {
-    setState(() {
-      if (_tabs.index == 0) {
-        _selectedOrders.addAll(_orders.map((o) => o['orderId'] as String));
-      } else {
-        _selectedDrafts.addAll(_draftSessions.map((d) => d['sessionId'] as String));
-      }
-    });
-  }
-
-  Future<void> _deleteSelected() async {
-    final n = _selectedCount;
-    if (n == 0) return;
-    final kind = _tabs.index == 0 ? 'order${n == 1 ? '' : 's'}' : 'draft${n == 1 ? '' : 's'}';
-
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => RfGlassDialog(
-        child: AlertDialog(
-          backgroundColor: Colors.transparent,
-          elevation: 0,
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(RfRadius.lg)),
-          title: Text('Delete $n $kind?', style: const TextStyle(color: RfColors.textPrimary)),
-          content: const Text(
-            'This cannot be undone.',
-            style: TextStyle(color: RfColors.textSecondary, fontSize: 13),
-          ),
-          actions: [
-            RfButton.secondary(label: 'Cancel', onPressed: () => Navigator.pop(ctx, false)),
-            RfButton.danger(label: 'Delete', onPressed: () => Navigator.pop(ctx, true)),
-          ],
-        ),
-      ),
-    );
-    if (ok != true) return;
-    int deleted = 0;
-    if (_tabs.index == 0) {
-      for (final id in _selectedOrders.toList()) {
-        if (await _storage.deleteOrder(id)) deleted++;
-      }
-    } else {
-      // Selected drafts are now sessionIds — delete every file in each
-      // selected session.
-      final selectedIds = _selectedDrafts.toList();
-      for (final sid in selectedIds) {
-        final session = _draftSessions.firstWhere(
-          (s) => s['sessionId'] == sid,
-          orElse: () => <String, dynamic>{},
-        );
-        final paths = (session['draftPaths'] as List?)?.cast<String>() ?? const <String>[];
-        for (final p in paths) {
-          if (await _storage.deleteDraft(p)) deleted++;
-        }
-      }
-    }
-    _exitSelectionMode();
-    await _reload();
-    if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content: Text('$deleted item${deleted == 1 ? '' : 's'} deleted'),
-        duration: const Duration(seconds: 2),
-      ));
-    }
+    _tabs = TabController(length: 2, vsync: this, initialIndex: widget.startOnDrafts ? 1 : 0)
+      ..addListener(() => setState(() {}));
+    unawaited(_reload());
   }
 
   @override
   void dispose() {
-    _ordersScrollCtrl.dispose();
-    _draftsScrollCtrl.dispose();
     _tabs.dispose();
+    _search.dispose();
     super.dispose();
   }
+
+  // ── Loading ─────────────────────────────────────────────────────────────
 
   Future<void> _reload() async {
+    final run = ++_run;
     setState(() => _loading = true);
-    final orders = await _storage.listOrders();
-    final drafts = await _storage.listDrafts();
-    final sessions = _groupDraftsBySession(drafts);
-    // #region agent log
-    DebugSessionLog.log(
-      location: 'local_gallery_screen.dart:_reload',
-      message: 'gallery data loaded',
-      hypothesisId: 'H2-H11',
-      data: {
-        'orderCount': orders.length,
-        'draftFileCount': drafts.length,
-        'draftSessionCount': sessions.length,
-        'draftPaths': drafts.take(5).map((d) => d['path']).toList(),
-      },
-    );
-    // #endregion
-    if (!mounted) return;
+    await Future.wait([_loadOrders(run), _loadDrafts(run)]);
+    if (!mounted || run != _run) return;
+    setState(() => _loading = false);
+    // With nothing on screen the tab itself says so.
+    if ((_ordersFailed && _orders != null) || (_draftsFailed && _drafts != null)) {
+      showRfSnack(
+        context,
+        'Could not read the storage. This list may be out of date.',
+        tone: RfTone.error,
+        actionLabel: 'Retry',
+        onAction: () {
+          if (mounted) unawaited(_reload());
+        },
+      );
+    }
+  }
+
+  Future<void> _loadOrders(int run) async {
+    List<SavedOrder>? orders;
+    try {
+      orders = [for (final map in await _storage.listOrders()) SavedOrder.fromMap(map)]
+        ..sort((a, b) => b.takenAt.compareTo(a.takenAt));
+      // A folder that cannot be reached looks empty: "No saved orders" would
+      // send the operator looking for lost evidence.
+      if (orders.isEmpty && !await _storage.canWrite()) orders = null;
+    } catch (e) {
+      debugPrint('orders not read: $e');
+      orders = null;
+    }
+    if (!mounted || run != _run) return;
     setState(() {
-      _orders = orders;
-      _drafts = drafts;
-      _draftSessions = sessions;
-      _loading = false;
+      _ordersFailed = orders == null;
+      _orders = orders ?? _orders;
     });
   }
 
-  /// Draft files grouped into sessions: one per recorded video, with its
-  /// photos (see [groupDraftSessions] for the rules and why).
-  List<Map<String, dynamic>> _groupDraftsBySession(List<Map<String, dynamic>> drafts) =>
-      groupDraftSessions(drafts);
+  Future<void> _loadDrafts(int run) async {
+    List<DraftSession>? drafts;
+    try {
+      drafts = await DraftSession.list(_storage);
+    } catch (e) {
+      debugPrint('drafts not read: $e');
+    }
+    if (!mounted || run != _run) return;
+    setState(() {
+      _draftsFailed = drafts == null;
+      _drafts = drafts ?? _drafts;
+    });
+  }
 
-  /// Generic confirmation dialog.
-  Future<bool> _confirmDelete(String label) async {
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => RfGlassDialog(
-        child: AlertDialog(
-          backgroundColor: Colors.transparent,
-          elevation: 0,
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(RfRadius.lg)),
-          title: const Text('Delete?', style: TextStyle(color: RfColors.textPrimary)),
-          content: Text(
-            'Permanently delete $label?\n\nThis cannot be undone.',
-            style: const TextStyle(color: RfColors.textSecondary, fontSize: 13),
-          ),
-          actions: [
-            RfButton.secondary(label: 'Cancel', onPressed: () => Navigator.pop(ctx, false)),
-            RfButton.danger(label: 'Delete', onPressed: () => Navigator.pop(ctx, true)),
-          ],
-        ),
-      ),
+  // ── Opening ─────────────────────────────────────────────────────────────
+
+  Future<void> _openOrder(SavedOrder order) async {
+    final deleted = await _push(OrderDetailScreen(order: order));
+    if (!mounted) return;
+    if (deleted) setState(() => _orders?.remove(order));
+    unawaited(_reload());
+  }
+
+  Future<void> _openDraft(DraftSession draft) async {
+    final gone = await _push(DraftDetailScreen(session: draft));
+    if (!mounted) return;
+    if (gone) setState(() => _drafts?.remove(draft));
+    unawaited(_reload());
+  }
+
+  Future<bool> _push(Widget screen) async {
+    // Or the keyboard comes back up on return.
+    FocusManager.instance.primaryFocus?.unfocus();
+    return await Navigator.of(context).push<bool>(MaterialPageRoute(builder: (_) => screen)) ?? false;
+  }
+
+  // ── Selecting ───────────────────────────────────────────────────────────
+
+  Set<String> get _picked => _onDrafts ? _pickedDraftIds : _pickedOrderKeys;
+
+  /// Keys of what the open tab shows.
+  List<String> get _shownKeys => _onDrafts
+      ? [for (final d in _drafts ?? const <DraftSession>[]) d.id]
+      : [for (final o in _shownOrders) o.key];
+
+  void _toggle(String key) {
+    if (!_selecting) FocusManager.instance.primaryFocus?.unfocus();
+    setState(() {
+      _selecting = true;
+      if (!_picked.remove(key)) _picked.add(key);
+    });
+  }
+
+  void _stopSelecting() => setState(() {
+        _selecting = false;
+        _pickedOrderKeys.clear();
+        _pickedDraftIds.clear();
+      });
+
+  Future<void> _deletePicked() async {
+    final onDrafts = _onDrafts;
+    final orders = [
+      if (!onDrafts)
+        for (final o in _shownOrders)
+          if (_pickedOrderKeys.contains(o.key)) o,
+    ];
+    final drafts = [
+      if (onDrafts)
+        for (final d in _drafts ?? const <DraftSession>[])
+          if (_pickedDraftIds.contains(d.id)) d,
+    ];
+    final n = orders.length + drafts.length;
+    if (n == 0 || _deleting) return;
+
+    final bytes = [...orders.map((o) => o.sizeBytes), ...drafts.map((d) => d.sizeBytes)].fold(0, (a, b) => a + b);
+    final claims = orders.where((o) => o.isClaim).length;
+    final withEarlier = orders.where((o) => o.earlierSaves > 0).length;
+    final what = onDrafts ? 'draft' : 'order';
+    final videos = orders.where((o) => o.videoPath != null).length + drafts.where((d) => d.videoPath != null).length;
+    final photos = [...orders.map((o) => o.photos.length), ...drafts.map((d) => d.photos.length)].fold(0, (a, b) => a + b);
+    final files = [
+      if (videos > 0) countOf(videos, 'video'),
+      if (photos > 0) countOf(photos, 'photo'),
+    ].join(' and ');
+    final claimNote = switch (claims) {
+      0 => null,
+      _ when n == 1 => 'It is claim evidence.',
+      _ when claims == n => 'All of them are claim evidence.',
+      1 => '1 of them is claim evidence.',
+      _ => '$claims of them are claim evidence.',
+    };
+    final ok = await showRfConfirm(
+      context,
+      title: 'Delete ${countOf(n, what)}?',
+      message: [
+        '${files.isEmpty ? 'Everything in ${n == 1 ? 'it' : 'them'}' : files} (${sizeLabel(bytes)}) will be deleted for good.',
+        if (claimNote != null) claimNote,
+        if (withEarlier > 0) n == 1 ? 'Its earlier saves go with it.' : 'Earlier saves of the same orders go with them.',
+      ].join('\n\n'),
+      confirmLabel: 'Delete',
+      danger: true,
     );
-    return ok ?? false;
+    if (!ok || !mounted) return;
+
+    setState(() => _deleting = true);
+    var left = 0;
+    for (final o in orders) {
+      if (!await _storage.deleteOrder(o.key)) left++;
+    }
+    for (final d in drafts) {
+      if (await d.delete(_storage) > 0) left++;
+    }
+    if (!mounted) return;
+    await _reload();
+    if (!mounted) return;
+    setState(() => _deleting = false);
+    if (left == 0) {
+      _stopSelecting();
+      showRfSnack(context, '${countOf(n, what)} deleted', tone: RfTone.success);
+    } else {
+      // What is left stays ticked, for another try.
+      showRfSnack(
+        context,
+        '${n - left} deleted, ${countOf(left, what)} could not be deleted. Check the storage.',
+        tone: RfTone.error,
+      );
+    }
   }
 
-  Future<void> _deleteOrder(Map<String, dynamic> order) async {
-    final id = order['orderId'] as String;
-    final ok = await _confirmDelete('order $id');
-    if (!ok) return;
-    final deleted = await _storage.deleteOrder(order['orderId'] as String);
-    if (deleted && mounted) {
-      unawaited(_reload());
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-        content: Text('Order deleted'),
-        duration: Duration(seconds: 2),
-      ));
+  Future<void> _deleteDraft(DraftSession draft) async {
+    final ok = await showRfConfirm(
+      context,
+      title: 'Delete this draft?',
+      message: '${draft.mode == null ? 'Recovered video' : modeName(draft.mode)}, ${whenLabel(draft.takenAt)}\n'
+          'Everything in it (${draft.contents}) will be deleted for good.',
+      confirmLabel: 'Delete',
+      danger: true,
+    );
+    if (!ok || !mounted) return;
+    final left = await draft.delete(_storage);
+    if (!mounted) return;
+    if (left == 0) {
+      setState(() => _drafts?.remove(draft));
+      showRfSnack(context, 'Draft deleted', tone: RfTone.success);
+    } else {
+      showRfSnack(context, '${countOf(left, 'file')} could not be deleted.', tone: RfTone.error);
     }
+    unawaited(_reload());
   }
 
-  /// Delete an entire draft session — every video + every photo within
-  /// the same time window. Matches the "delete order" semantics so users
-  /// don't have to delete photos one-by-one after deleting the video.
-  Future<void> _deleteDraftSession(Map<String, dynamic> session) async {
-    final mode = session['mode'] as String;
-    final paths = (session['draftPaths'] as List).cast<String>();
-    final n = paths.length;
-    final ok = await _confirmDelete('$mode draft session ($n file${n == 1 ? '' : 's'})');
-    if (!ok) return;
-    int deleted = 0;
-    for (final p in paths) {
-      if (await _storage.deleteDraft(p)) deleted++;
-    }
-    if (mounted) {
-      unawaited(_reload());
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content: Text('Deleted $deleted file${deleted == 1 ? '' : 's'}'),
-        duration: const Duration(seconds: 2),
-      ));
-    }
-  }
+  // ── Build ───────────────────────────────────────────────────────────────
 
   @override
   Widget build(BuildContext context) {
-    return RfGlassScaffold(
-      appBar: _selectionMode ? _buildSelectionAppBar() : _buildNormalAppBar(),
-      body: _loading
-          ? const Center(child: CircularProgressIndicator(color: RfColors.textMuted))
-          : TabBarView(
-              controller: _tabs,
-              children: [
-                _buildOrdersList(),
-                _buildDraftsList(),
-              ],
+    return PopScope(
+      canPop: !_selecting && !_deleting,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) return;
+        if (_deleting) {
+          showRfSnack(context, 'One moment, still deleting');
+        } else {
+          _stopSelecting();
+        }
+      },
+      child: RfGlassScaffold(
+        appBar: _selecting ? _selectionBar() : _normalBar(),
+        body: Column(children: [
+          BusyLine(_loading || _deleting),
+          Expanded(
+            child: AbsorbPointer(
+              absorbing: _deleting,
+              child: TabBarView(controller: _tabs, children: [_ordersTab(), _draftsTab()]),
             ),
+          ),
+        ]),
+      ),
     );
   }
 
-  PreferredSizeWidget _buildNormalAppBar() {
-    return RfGlassAppBar(
-      title: 'Gallery',
-      bottom: TabBar(
+  PreferredSizeWidget _tabBar() => TabBar(
         controller: _tabs,
         indicatorColor: RfColors.action,
         labelColor: RfColors.textPrimary,
         unselectedLabelColor: RfColors.textSecondary,
         tabs: [
-          Tab(text: 'Orders (${_orders.length})'),
-          Tab(text: 'Drafts (${_draftSessions.length})'),
+          Tab(text: _orders == null ? 'Orders' : 'Orders (${_orders!.length})'),
+          Tab(text: _drafts == null ? 'Drafts' : 'Drafts (${_drafts!.length})'),
         ],
-      ),
-      actions: [
-        RfIconButton(
-          icon: Icons.checklist_rounded,
-          tooltip: 'Select',
-          size: 40,
-          onPressed: (_orders.isEmpty && _drafts.isEmpty) ? null : _enterSelectionMode,
-        ),
-        const SizedBox(width: 8),
-        RfIconButton(icon: Icons.refresh, tooltip: 'Refresh', size: 40, onPressed: _reload),
-        const SizedBox(width: 12),
-      ],
-    );
-  }
+      );
 
-  PreferredSizeWidget _buildSelectionAppBar() {
-    final n = _selectedCount;
-    final total = _tabs.index == 0 ? _orders.length : _draftSessions.length;
-    final allSelected = n == total && total > 0;
+  PreferredSizeWidget _normalBar() => RfGlassAppBar(
+        title: 'Gallery',
+        bottom: _tabBar(),
+        actions: [
+          RfIconButton(
+            icon: Icons.checklist_rounded,
+            tooltip: 'Select',
+            onPressed: _shownKeys.isEmpty ? null : () => setState(() => _selecting = true),
+          ),
+          RfIconButton(icon: Icons.refresh_rounded, tooltip: 'Refresh', onPressed: _loading ? null : _reload),
+          const SizedBox(width: RfSpace.sm),
+        ],
+      );
+
+  PreferredSizeWidget _selectionBar() {
+    final shown = _shownKeys;
+    final n = shown.where(_picked.contains).length;
+    final all = n == shown.length && n > 0;
     return RfGlassAppBar(
       leading: RfIconButton(
-        icon: Icons.close,
-        color: RfColors.textPrimary,
-        size: 40,
-        onPressed: _exitSelectionMode,
+        icon: Icons.close_rounded,
+        tooltip: 'Stop selecting',
+        onPressed: _deleting ? null : _stopSelecting,
       ),
-      titleWidget: Text(
-        n == 0 ? 'Select items' : '$n selected',
-        style: const TextStyle(color: RfColors.textPrimary, fontWeight: FontWeight.w600),
-      ),
-      bottom: TabBar(
-        controller: _tabs,
-        indicatorColor: RfColors.action,
-        labelColor: RfColors.textPrimary,
-        unselectedLabelColor: RfColors.textSecondary,
-        tabs: [
-          Tab(text: 'Orders (${_orders.length})'),
-          Tab(text: 'Drafts (${_draftSessions.length})'),
-        ],
-      ),
+      titleWidget: FittedBox(fit: BoxFit.scaleDown, child: Text('$n selected')),
+      bottom: _tabBar(),
       actions: [
         RfButton.secondary(
-          label: allSelected ? 'Clear' : 'Select all',
+          label: all ? 'Select none' : 'Select all',
           size: RfButtonSize.small,
-          onPressed: total == 0 ? null : (allSelected ? () {
-            setState(() {
-              if (_tabs.index == 0) {
-                _selectedOrders.clear();
-              } else {
-                _selectedDrafts.clear();
-              }
-            });
-          } : _selectAll),
+          onPressed: shown.isEmpty || _deleting
+              ? null
+              : () => setState(() => all ? _picked.removeAll(shown) : _picked.addAll(shown)),
         ),
-        const SizedBox(width: 6),
         RfIconButton(
-          icon: Icons.delete_outline,
-          color: RfColors.error,
+          icon: Icons.delete_outline_rounded,
+          color: RfColors.errorText,
           tooltip: 'Delete selected',
-          size: 40,
-          onPressed: n == 0 ? null : _deleteSelected,
+          onPressed: n == 0 || _deleting ? null : _deletePicked,
         ),
-        const SizedBox(width: 12),
+        const SizedBox(width: RfSpace.sm),
       ],
     );
   }
 
-  Widget _buildOrdersList() {
-    if (_orders.isEmpty) {
-      return _buildEmpty('No saved orders yet', 'Complete a PK or RT session to see it here.');
+  Widget _ordersTab() {
+    final orders = _orders;
+    if (orders == null) return _notRead(failed: _ordersFailed);
+    if (orders.isEmpty) {
+      return const RfEmptyState(
+        icon: Icons.inventory_2_outlined,
+        title: 'No saved orders',
+        message: 'Each packing and return you save shows up here.',
+      );
     }
-    return RefreshIndicator(
-      onRefresh: _reload,
-      color: RfColors.action,
-      child: ListView.separated(
-        controller: _ordersScrollCtrl,
-        primary: false,
-        physics: const AlwaysScrollableScrollPhysics(),
-        padding: const EdgeInsets.all(16),
-        itemCount: _orders.length,
-        separatorBuilder: (_, __) => const SizedBox(height: 10),
-        itemBuilder: (_, i) {
-          final o = _orders[i];
-          final id = o['orderId'] as String;
-          final selected = _selectedOrders.contains(id);
-          return _OrderCard(
-            order: o,
-            selectionMode: _selectionMode,
-            selected: selected,
-            onTap: () async {
-              if (_selectionMode) {
-                _toggleSelectOrder(id);
-                return;
-              }
-              await Navigator.push(
-                context,
-                MaterialPageRoute<void>(builder: (_) => _OrderDetailScreen(order: o)),
-              );
-              unawaited(_reload());
-            },
-            onLongPress: () {
-              if (!_selectionMode) _enterSelectionMode();
-              _toggleSelectOrder(id);
-            },
-            onDelete: () => _deleteOrder(o),
+    final shown = _shownOrders;
+    final query = _search.text.trim();
+    final narrowed = query.isNotEmpty || _filter != _Filter.all;
+    final list = shown.isEmpty
+        ? RfEmptyState(
+            icon: Icons.search_off_rounded,
+            title: 'No order found',
+            message: query.isEmpty
+                ? 'None of the saved orders is under "${_filter.label}".'
+                : 'Nothing has "$query" in its Order ID or AWB'
+                    '${_filter == _Filter.all ? '' : ' under "${_filter.label}"'}.',
+            actionLabel: 'Clear',
+            onAction: _clearSearch,
+          )
+        : _dayList(
+            // Its own place in the list for each search, and the same one after
+            // a reload or a look at the other tab.
+            key: PageStorageKey('orders ${_filter.name} $query'),
+            note: narrowed ? '${shown.length} of ${countOf(orders.length, 'order')}' : null,
+            items: shown,
+            takenAt: (o) => o.takenAt,
+            card: (o) => savedOrderCard(
+              o,
+              selected: _selecting ? _pickedOrderKeys.contains(o.key) : null,
+              onTap: () => _selecting ? _toggle(o.key) : _openOrder(o),
+              onLongPress: () => _toggle(o.key),
+            ),
           );
-        },
-      ),
+    return LayoutBuilder(
+      builder: (_, box) => Column(children: [
+        // A small phone with the keyboard up needs the room for the results.
+        _searchBar(filters: box.maxHeight > 320 || _filter != _Filter.all),
+        Expanded(child: list),
+      ]),
     );
   }
 
-  Widget _buildDraftsStats() {
-    return RfGlassContainer(
-      blurEnabled: false,
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-      child: Row(children: [
-        _statChip(Icons.drafts_outlined, '${_draftSessions.length} session${_draftSessions.length == 1 ? '' : 's'}', RfColors.textSecondary),
-        const SizedBox(width: 6),
-        const Expanded(
-          child: Text(
-            'Capture sessions saved before order ID was assigned — tap to view video + photos',
-            style: TextStyle(color: RfColors.textSecondary, fontSize: 11),
-          ),
+  void _clearSearch() => setState(() {
+        _search.clear();
+        _filter = _Filter.all;
+      });
+
+  Widget _searchBar({required bool filters}) => Padding(
+        padding: const EdgeInsets.fromLTRB(RfSpace.page, RfSpace.md, RfSpace.page, 0),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            TextField(
+              key: const ValueKey('gallery_search'),
+              controller: _search,
+              autocorrect: false,
+              textInputAction: TextInputAction.search,
+              onChanged: (_) => setState(() {}),
+              decoration: InputDecoration(
+                hintText: 'Order ID or AWB',
+                isDense: true,
+                prefixIcon: const Icon(Icons.search_rounded, size: 20, color: RfColors.textSecondary),
+                suffixIcon: _search.text.isEmpty
+                    ? null
+                    : IconButton(
+                        icon: const Icon(Icons.close_rounded, size: 20, color: RfColors.textSecondary),
+                        tooltip: 'Clear the search',
+                        onPressed: () => setState(_search.clear),
+                      ),
+              ),
+            ),
+            if (filters)
+              SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(children: [
+                  for (final f in _Filter.values) ...[
+                    RfChip(label: f.label, active: _filter == f, onPressed: () => setState(() => _filter = f)),
+                    const SizedBox(width: RfSpace.sm),
+                  ],
+                ]),
+              ),
+          ],
         ),
-      ]),
-    );
-  }
+      );
 
-  static Widget _statChip(IconData icon, String label, Color color) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-      decoration: BoxDecoration(
-        color: color.withAlpha(30),
-        borderRadius: BorderRadius.circular(6),
-      ),
-      child: Row(mainAxisSize: MainAxisSize.min, children: [
-        Icon(icon, color: color, size: 13),
-        const SizedBox(width: 4),
-        Text(label, style: TextStyle(color: color, fontSize: 11, fontWeight: FontWeight.w600)),
-      ]),
-    );
-  }
-
-  Widget _buildDraftsList() {
-    if (_draftSessions.isEmpty) {
-      return _buildEmpty('No drafts', 'Cancel after stop keeps the video here — tap Finish save to add Order ID.');
+  Widget _draftsTab() {
+    final drafts = _drafts;
+    if (drafts == null) return _notRead(failed: _draftsFailed);
+    if (drafts.isEmpty) {
+      return const RfEmptyState(
+        icon: Icons.inbox_outlined,
+        title: 'No drafts',
+        message: 'A recording that was not finished waits here until you save or delete it.',
+      );
     }
+    return _dayList(
+      key: const PageStorageKey('drafts'),
+      note: 'Not saved under an order yet. Open one to finish it.',
+      items: drafts,
+      takenAt: (d) => d.takenAt,
+      card: _draftCard,
+    );
+  }
+
+  Widget _draftCard(DraftSession d) => GalleryCard(
+        photoPath: d.photos.firstOrNull?.path,
+        icon: d.videoBroken || d.videoPath == null ? Icons.videocam_off_outlined : Icons.play_circle_outline_rounded,
+        title: Text(d.mode == null ? 'Recovered video' : '${modeName(d.mode)} draft', style: RfType.label),
+        tags: [
+          if (d.mode != null) ModeTag(d.mode),
+          if (d.videoPath == null)
+            const RfTag('No video', color: RfColors.amber)
+          else if (d.videoBroken)
+            const RfTag('Cut off', color: RfColors.amber)
+          else if (d.videoTooShort)
+            const RfTag('Too short', color: RfColors.amber)
+          else if (d.recovered)
+            const RfTag('Recovered', color: RfColors.textSecondary),
+        ],
+        facts: [
+          timeLabel(d.takenAt),
+          if (d.photos.isNotEmpty) countOf(d.photos.length, 'photo'),
+          sizeLabel(d.sizeBytes),
+        ].join(' · '),
+        trailing: _selecting
+            ? null
+            : RfIconButton(
+                icon: Icons.delete_outline_rounded,
+                color: RfColors.textSecondary,
+                tooltip: 'Delete draft',
+                onPressed: () => _deleteDraft(d),
+              ),
+        selected: _selecting ? _pickedDraftIds.contains(d.id) : null,
+        onTap: () => _selecting ? _toggle(d.id) : _openDraft(d),
+        onLongPress: () => _toggle(d.id),
+      );
+
+  /// A tab whose list has never been read.
+  Widget _notRead({required bool failed}) => failed
+      ? RfEmptyState(
+          icon: Icons.sd_card_alert_outlined,
+          title: 'Could not read the storage',
+          message: 'Nothing was deleted. Check that the storage is connected and that the app may use it.',
+          actionLabel: 'Retry',
+          actionIcon: Icons.refresh_rounded,
+          onAction: _loading ? null : _reload,
+        )
+      : const Center(child: CircularProgressIndicator(color: RfColors.textMuted));
+
+  /// [items] under a heading for each day.
+  Widget _dayList<T extends Object>({
+    required Key key,
+    String? note,
+    required List<T> items,
+    required DateTime Function(T) takenAt,
+    required Widget Function(T) card,
+  }) {
+    // A String is a day's heading.
+    final rows = <Object>[];
+    DateTime? day;
+    for (final item in items) {
+      final at = takenAt(item);
+      // Named only when the day changes: this runs for every saved order at
+      // every letter typed in the search.
+      if (day == null || !DateUtils.isSameDay(day, at)) rows.add(dayLabel(day = at));
+      rows.add(item);
+    }
+    final header = note == null ? 0 : 1;
     return RefreshIndicator(
+      color: RfColors.textPrimary,
+      backgroundColor: RfColors.card,
       onRefresh: _reload,
-      color: RfColors.action,
-      child: ListView.separated(
-        controller: _draftsScrollCtrl,
-        primary: false,
+      child: ListView.builder(
+        key: key,
         physics: const AlwaysScrollableScrollPhysics(),
-        padding: const EdgeInsets.all(16),
-        itemCount: _draftSessions.length + 1,
-        separatorBuilder: (_, __) => const SizedBox(height: 10),
+        keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+        padding: EdgeInsets.fromLTRB(
+          RfSpace.page,
+          RfSpace.sm,
+          RfSpace.page,
+          RfSpace.xxl + MediaQuery.viewPaddingOf(context).bottom,
+        ),
+        itemCount: rows.length + header,
         itemBuilder: (_, i) {
-          if (i == 0) return _buildDraftsStats();
-          final idx = i - 1;
-          final s = _draftSessions[idx];
-          final sid = s['sessionId'] as String;
-          final selected = _selectedDrafts.contains(sid);
-          return _DraftSessionCard(
-            session: s,
-            selectionMode: _selectionMode,
-            selected: selected,
-            onTap: () {
-              unawaited(Navigator.push(context, MaterialPageRoute<void>(
-                builder: (_) => _DraftDetailScreen(session: s),
-              )).then((_) => _reload()));
-            },
-            onTapInSelectionMode: () => _toggleSelectDraft(sid),
-            onLongPress: () {
-              if (!_selectionMode) _enterSelectionMode();
-              _toggleSelectDraft(sid);
-            },
-            onDelete: () => _deleteDraftSession(s),
-          );
+          if (i < header) return Text(note!, style: RfType.caption);
+          final row = rows[i - header];
+          return row is T
+              ? Padding(padding: const EdgeInsets.only(bottom: RfSpace.sm), child: card(row))
+              : Padding(
+                  padding: const EdgeInsets.only(top: RfSpace.md, bottom: RfSpace.sm),
+                  child: Text(row as String, style: RfType.section),
+                );
         },
-      ),
-    );
-  }
-
-  Widget _buildEmpty(String title, String subtitle) {
-    return Center(
-      child: Padding(
-        padding: const EdgeInsets.all(32),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const Icon(Icons.inbox_outlined, color: RfColors.textMuted, size: 56),
-            const SizedBox(height: 16),
-            Text(title, style: const TextStyle(color: RfColors.textPrimary, fontSize: 16, fontWeight: FontWeight.w600)),
-            const SizedBox(height: 6),
-            Text(subtitle, textAlign: TextAlign.center, style: const TextStyle(color: RfColors.textSecondary, fontSize: 13)),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-// ─── Photo edit helpers ───────────────────────────────────────────────
-
-enum _PhotoAction { replace, remove, retag }
-
-Future<_PhotoAction?> _showPhotoActionSheet(
-  BuildContext context, {
-  required String sideLabel,
-  bool showRetag = false,
-}) {
-  return showModalBottomSheet<_PhotoAction>(
-    context: context,
-    backgroundColor: Colors.transparent,
-    builder: (ctx) => RfGlassSheet(
-      child: SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Padding(
-              padding: const EdgeInsets.only(top: 12),
-              child: Container(
-                width: 36,
-                height: 4,
-                decoration: BoxDecoration(
-                  color: RfColors.glassBorder(0.2),
-                  borderRadius: BorderRadius.circular(2),
-                ),
-              ),
-            ),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(20, 16, 20, 4),
-              child: Align(
-                alignment: Alignment.centerLeft,
-                child: Text(
-                  sideLabel.toUpperCase(),
-                  style: const TextStyle(
-                    color: RfColors.textPrimary,
-                    fontSize: 16,
-                    fontWeight: FontWeight.bold,
-                  ),
-                ),
-              ),
-            ),
-            _SheetActionTile(
-              icon: Icons.camera_alt_outlined,
-              iconColor: RfColors.action,
-              title: 'Replace photo',
-              subtitle: 'Capture a new image',
-              onTap: () => Navigator.pop(ctx, _PhotoAction.replace),
-            ),
-            if (showRetag)
-              _SheetActionTile(
-                icon: Icons.label_outline,
-                iconColor: RfColors.amber,
-                title: 'Re-tag photo',
-                subtitle: 'Change side label',
-                onTap: () => Navigator.pop(ctx, _PhotoAction.retag),
-              ),
-            _SheetActionTile(
-              icon: Icons.delete_outline,
-              iconColor: RfColors.error,
-              title: 'Remove photo',
-              titleColor: RfColors.error,
-              onTap: () => Navigator.pop(ctx, _PhotoAction.remove),
-            ),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(20, 0, 20, 16),
-              child: GestureDetector(
-                onTap: () => Navigator.pop(ctx),
-                child: Container(
-                  width: double.infinity,
-                  padding: const EdgeInsets.symmetric(vertical: 12),
-                  decoration: BoxDecoration(
-                    color: Colors.white10,
-                    borderRadius: BorderRadius.circular(10),
-                  ),
-                  child: const Center(child: Text('Cancel', style: TextStyle(color: RfColors.textSecondary))),
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
-    ),
-  );
-}
-
-/// A save error as a plain sentence: "Order ID is required", not
-/// "Invalid argument(s): Order ID is required" / "Bad state: ...".
-String _editErrorText(Object e) {
-  if (e is ArgumentError) return '${e.message}';
-  if (e is StateError) return e.message;
-  return '$e'.replaceFirst('Exception: ', '');
-}
-
-Future<bool> _confirmRemovePhoto(BuildContext context, String sideLabel) async {
-  final ok = await showDialog<bool>(
-    context: context,
-    builder: (ctx) => RfGlassDialog(
-      child: AlertDialog(
-        backgroundColor: Colors.transparent,
-        elevation: 0,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(RfRadius.lg)),
-        title: const Text('Remove photo?', style: TextStyle(color: RfColors.textPrimary)),
-        content: Text(
-          'Permanently remove the $sideLabel photo?\n\nThis cannot be undone.',
-          style: const TextStyle(color: RfColors.textSecondary, fontSize: 13),
-        ),
-        actions: [
-          RfButton.secondary(label: 'Cancel', onPressed: () => Navigator.pop(ctx, false)),
-          RfButton.danger(label: 'Remove', onPressed: () => Navigator.pop(ctx, true)),
-        ],
-      ),
-    ),
-  );
-  return ok ?? false;
-}
-
-PhotoSide? _photoSideFromOrderPath(String path) {
-  final filename = path.split(Platform.pathSeparator).last;
-  final base = filename.replaceAll(RegExp(r'\.(jpg|jpeg|png)$', caseSensitive: false), '');
-  final parts = base.split('_');
-  if (parts.length < 3) return null;
-  final sideName = parts.last;
-  for (final side in PhotoSide.values) {
-    if (side.name == sideName) return side;
-  }
-  return null;
-}
-
-/// Minimal stand-in for [ListTile] inside our bottom sheets — this codebase
-/// has no `RfListTile`, so this reproduces just enough of ListTile's layout
-/// (leading icon, title, optional subtitle, optional trailing, tap handler)
-/// for the photo-action sheet and the re-tag sheet. `onTap == null` renders
-/// the "disabled / current selection" look those two sheets rely on.
-class _SheetActionTile extends StatelessWidget {
-  final IconData icon;
-  final Color iconColor;
-  final String title;
-  final Color titleColor;
-  final FontWeight titleWeight;
-  final String? subtitle;
-  final Widget? trailing;
-  final VoidCallback? onTap;
-
-  const _SheetActionTile({
-    required this.icon,
-    required this.iconColor,
-    required this.title,
-    this.titleColor = RfColors.textPrimary,
-    this.titleWeight = FontWeight.normal,
-    this.subtitle,
-    this.trailing,
-    this.onTap,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return InkWell(
-      onTap: onTap,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-        child: Row(
-          children: [
-            Icon(icon, color: iconColor),
-            const SizedBox(width: 24),
-            Expanded(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(title, style: TextStyle(color: titleColor, fontWeight: titleWeight)),
-                  if (subtitle != null) ...[
-                    const SizedBox(height: 2),
-                    Text(subtitle!, style: const TextStyle(color: RfColors.textSecondary, fontSize: 12)),
-                  ],
-                ],
-              ),
-            ),
-            if (trailing != null) trailing!,
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-// ─── Order card ────────────────────────────────────────────────────────
-
-class _OrderCard extends StatelessWidget {
-  final Map<String, dynamic> order;
-  final bool selectionMode;
-  final bool selected;
-  final VoidCallback onTap;
-  final VoidCallback onLongPress;
-  final VoidCallback onDelete;
-
-  const _OrderCard({
-    required this.order,
-    required this.selectionMode,
-    required this.selected,
-    required this.onTap,
-    required this.onLongPress,
-    required this.onDelete,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final photoPaths = (order['photoPaths'] as List).cast<String>();
-    final hasVideo = order['videoPath'] != null;
-    final sizeMb = ((order['sizeBytes'] as int) / (1024 * 1024)).toStringAsFixed(1);
-    final modified = DateTime.parse(order['modifiedAt'] as String);
-    final ts = '${modified.day}/${modified.month}/${modified.year} '
-               '${modified.hour.toString().padLeft(2, '0')}:${modified.minute.toString().padLeft(2, '0')}';
-
-    return RfGlassContainer(
-      blurEnabled: false,
-      padding: const EdgeInsets.all(12),
-      tint: selected ? RfColors.action.withValues(alpha: 0.25) : null,
-      borderColor: selected ? RfColors.action : RfColors.border,
-      onTap: onTap,
-      onLongPress: onLongPress,
-      child: Row(
-        children: [
-          // Selection checkbox (only in selection mode)
-          if (selectionMode) ...[
-            Icon(
-              selected ? Icons.check_circle : Icons.radio_button_unchecked,
-              color: selected ? RfColors.action : RfColors.textMuted,
-              size: 22,
-            ),
-            const SizedBox(width: 10),
-          ],
-          // Thumbnail — first photo if available, else video icon
-          Container(
-            width: 64, height: 64,
-            decoration: BoxDecoration(
-              color: Colors.black,
-              borderRadius: BorderRadius.circular(8),
-              border: Border.all(color: Colors.white12),
-            ),
-            clipBehavior: Clip.hardEdge,
-            child: photoPaths.isNotEmpty
-                ? Image.file(File(photoPaths.first), fit: BoxFit.cover, cacheWidth: 200,
-                    errorBuilder: (_, __, ___) => const Icon(Icons.broken_image, color: Colors.white24))
-                : Icon(hasVideo ? Icons.videocam : Icons.folder, color: RfColors.textMuted, size: 28),
-          ),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  order['bareOrderId'] as String? ?? order['orderId'] as String,
-                  style: const TextStyle(
-                    color: RfColors.textPrimary,
-                    fontSize: 14,
-                    fontWeight: FontWeight.w600,
-                    fontFamily: 'monospace',
-                  ),
-                ),
-                const SizedBox(height: 4),
-                Text(ts, style: const TextStyle(color: RfColors.textSecondary, fontSize: 11)),
-                const SizedBox(height: 4),
-                Wrap(spacing: 8, runSpacing: 4, children: [
-                  if (order['mode'] != null)
-                    _chip(
-                      Icons.label_outline,
-                      (order['mode'] as String).toUpperCase(),
-                      (order['mode'] as String) == 'pk'
-                          ? RfColors.pkAccent
-                          : RfColors.rtAccent,
-                    ),
-                  _chip(Icons.videocam, hasVideo ? 'Video' : 'No video', hasVideo ? RfColors.successLight : RfColors.textSecondary),
-                  _chip(Icons.photo, '${photoPaths.length} photo${photoPaths.length == 1 ? '' : 's'}', RfColors.textSecondary),
-                  _chip(Icons.sd_storage, '$sizeMb MB', RfColors.textSecondary),
-                ]),
-              ],
-            ),
-          ),
-          if (!selectionMode)
-            RfIconButton(
-              icon: Icons.delete_outline,
-              color: RfColors.error,
-              tooltip: 'Delete',
-              size: 40,
-              onPressed: onDelete,
-            ),
-        ],
-      ),
-    );
-  }
-
-  static Widget _chip(IconData icon, String text, Color color) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-      decoration: BoxDecoration(
-        color: color.withAlpha(30),
-        borderRadius: BorderRadius.circular(8),
-      ),
-      child: Row(mainAxisSize: MainAxisSize.min, children: [
-        Icon(icon, size: 11, color: color),
-        const SizedBox(width: 3),
-        Text(text, style: TextStyle(color: color, fontSize: 10, fontWeight: FontWeight.w500)),
-      ]),
-    );
-  }
-}
-
-// ─── Draft session card ────────────────────────────────────────────────
-//
-// Mirrors _OrderCard layout (thumbnail + title + chips + delete) so the
-// drafts list visually matches the orders list. A "session" is a group of
-// draft files (1 video + 0-N photos) that were captured close together,
-// before the user assigned an Order ID via the save flow.
-//
-// Replaces the old _DraftCard which showed each file as a separate row
-// and forced photos/videos to open in separate viewers — the user
-// explicitly asked: "make draft entries similar to order entries / upon
-// tap shows video and images". This card opens _DraftDetailScreen which
-// renders the inline video player + photos grid, exactly like
-// _OrderDetailScreen does for completed orders.
-
-class _DraftSessionCard extends StatelessWidget {
-  final Map<String, dynamic> session;
-  final bool selectionMode;
-  final bool selected;
-  final VoidCallback onTap;
-  final VoidCallback onTapInSelectionMode;
-  final VoidCallback onLongPress;
-  final VoidCallback onDelete;
-
-  const _DraftSessionCard({
-    required this.session,
-    required this.selectionMode,
-    required this.selected,
-    required this.onTap,
-    required this.onTapInSelectionMode,
-    required this.onLongPress,
-    required this.onDelete,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final mode = session['mode'] as String;
-    final videoPath = session['videoPath'] as String?;
-    final photoPaths = (session['photoPaths'] as List).cast<String>();
-    final sizeMb = ((session['sizeBytes'] as int) / (1024 * 1024)).toStringAsFixed(1);
-    final modified = DateTime.parse(session['modifiedAt'] as String);
-    final ts = '${modified.day}/${modified.month}/${modified.year} '
-               '${modified.hour.toString().padLeft(2, '0')}:${modified.minute.toString().padLeft(2, '0')}';
-    final hasRecovered = session['hasRecovered'] as bool? ?? false;
-    final hasVideo = videoPath != null;
-
-    // Thumbnail: first photo if available, else video icon
-    final Widget thumbnail = photoPaths.isNotEmpty
-        ? Image.file(File(photoPaths.first), fit: BoxFit.cover, cacheWidth: 200,
-            errorBuilder: (_, __, ___) => const Icon(Icons.broken_image, color: Colors.white24))
-        : Stack(alignment: Alignment.center, children: [
-            Icon(
-              hasRecovered ? Icons.restore_rounded : (hasVideo ? Icons.videocam_outlined : Icons.photo),
-              color: hasRecovered ? RfColors.amber : RfColors.textMuted,
-              size: 28,
-            ),
-            if (hasVideo)
-              const Positioned(
-                bottom: 4, right: 4,
-                child: Icon(Icons.play_arrow_rounded, color: RfColors.textSecondary, size: 16),
-              ),
-          ]);
-
-    final accent = mode == 'PK' ? RfColors.pkAccent : RfColors.rtAccent;
-
-    return RfGlassContainer(
-      blurEnabled: false,
-      padding: const EdgeInsets.all(12),
-      tint: selected ? RfColors.action.withValues(alpha: 0.25) : null,
-      borderColor: selected
-          ? RfColors.action
-          : (hasRecovered ? RfColors.amber.withAlpha(120) : RfColors.border),
-      onLongPress: onLongPress,
-      onTap: selectionMode ? onTapInSelectionMode : onTap,
-      child: Row(
-        children: [
-          if (selectionMode) ...[
-            Icon(
-              selected ? Icons.check_circle : Icons.radio_button_unchecked,
-              color: selected ? RfColors.action : RfColors.textMuted,
-              size: 22,
-            ),
-            const SizedBox(width: 10),
-          ],
-          // Thumbnail
-          Container(
-            width: 64, height: 64,
-            decoration: BoxDecoration(
-              color: Colors.black,
-              borderRadius: BorderRadius.circular(8),
-              border: Border.all(color: Colors.white12),
-            ),
-            clipBehavior: Clip.hardEdge,
-            child: thumbnail,
-          ),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(children: [
-                  // Mode badge (PK/RT) with accent
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                    decoration: BoxDecoration(color: accent, borderRadius: BorderRadius.circular(6)),
-                    child: Text(
-                      '$mode DRAFT',
-                      style: const TextStyle(color: RfColors.textPrimary, fontSize: 10, fontWeight: FontWeight.w800, letterSpacing: 0.5),
-                    ),
-                  ),
-                  const SizedBox(width: 6),
-                  const Flexible(
-                    child: Text(
-                      'No order ID yet',
-                      style: TextStyle(color: RfColors.textSecondary, fontSize: 11, fontStyle: FontStyle.italic),
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ),
-                ]),
-                const SizedBox(height: 4),
-                Text(ts, style: const TextStyle(color: RfColors.textSecondary, fontSize: 11)),
-                const SizedBox(height: 4),
-                Wrap(spacing: 8, runSpacing: 4, children: [
-                  _chip(Icons.videocam, hasVideo ? 'Video' : 'No video', hasVideo ? RfColors.successLight : RfColors.textSecondary),
-                  _chip(Icons.photo, '${photoPaths.length} photo${photoPaths.length == 1 ? '' : 's'}', RfColors.textSecondary),
-                  _chip(Icons.sd_storage, '$sizeMb MB', RfColors.textSecondary),
-                  if (hasRecovered)
-                    _chip(Icons.restore_rounded, 'Recovered', RfColors.amber),
-                ]),
-              ],
-            ),
-          ),
-          if (!selectionMode)
-            RfIconButton(
-              icon: Icons.delete_outline,
-              color: RfColors.error,
-              tooltip: 'Delete',
-              size: 40,
-              onPressed: onDelete,
-            ),
-        ],
-      ),
-    );
-  }
-
-  static Widget _chip(IconData icon, String text, Color color) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-      decoration: BoxDecoration(
-        color: color.withAlpha(30),
-        borderRadius: BorderRadius.circular(8),
-      ),
-      child: Row(mainAxisSize: MainAxisSize.min, children: [
-        Icon(icon, size: 11, color: color),
-        const SizedBox(width: 3),
-        Text(text, style: TextStyle(color: color, fontSize: 10, fontWeight: FontWeight.w500)),
-      ]),
-    );
-  }
-}
-
-// ─── Order detail screen ───────────────────────────────────────────────
-
-class _OrderDetailScreen extends StatefulWidget {
-  final Map<String, dynamic> order;
-  const _OrderDetailScreen({required this.order});
-  @override State<_OrderDetailScreen> createState() => _OrderDetailScreenState();
-}
-
-/// True when an edited Order ID would not be recognised by the other systems:
-/// not an Amazon / website shape and not a valid return AWB either. An
-/// untouched id never counts, so old odd names are not nagged about.
-bool _orderIdLooksOff(String text, String original) {
-  final cleaned = OrderIdFormat.clean(text);
-  if (cleaned.isEmpty || cleaned == original) return false;
-  return !isOrderIdShape(cleaned) && !isValidReturnAwb(cleaned);
-}
-
-class _OrderDetailScreenState extends State<_OrderDetailScreen> {
-  late Map<String, dynamic> order;
-  bool _savingEdit = false;
-  bool _videoZoomed = false;
-  final _storage = LocalStorageService();
-
-  @override void initState() {
-    super.initState();
-    order = Map<String, dynamic>.from(widget.order);
-  }
-
-  CaptureMode? get _mode {
-    final modeStr = order['mode'] as String?;
-    if (modeStr == 'pk') return CaptureMode.pk;
-    if (modeStr == 'rt') return CaptureMode.rt;
-    return FileNamingService.modeFromFolder(order['orderId'] as String);
-  }
-
-  /// Parse the side tag (front/back/label/contents/serial) out of a photo
-  /// filename of the form `{orderId}_{PK|RT}_{side}.jpg`.
-  String _sideFromPath(String path) {
-    return _photoSideFromOrderPath(path)?.name ?? '?';
-  }
-
-  Future<void> _reloadOrder() async {
-    final all = await _storage.listOrders();
-    final fresh = all.firstWhere(
-      (o) => o['orderId'] == order['orderId'],
-      orElse: () => order,
-    );
-    if (!mounted) return;
-    setState(() => order = Map<String, dynamic>.from(fresh));
-  }
-
-  Future<void> _handlePhotoAction(String photoPath) async {
-    final side = _photoSideFromOrderPath(photoPath);
-    final sideLabel = side?.name ?? _sideFromPath(photoPath);
-    final action = await _showPhotoActionSheet(
-      context,
-      sideLabel: sideLabel,
-      showRetag: true,
-    );
-    if (!mounted || action == null) return;
-
-    switch (action) {
-      case _PhotoAction.retag:
-        await _showRenameSheet(photoPath);
-      case _PhotoAction.replace:
-        await _replaceOrderPhoto(photoPath, side);
-      case _PhotoAction.remove:
-        await _removeOrderPhoto(photoPath, side);
-    }
-  }
-
-  Future<void> _replaceOrderPhoto(String currentPath, PhotoSide? side) async {
-    final mode = _mode;
-    if (mode == null) return;
-    final resolvedSide = side ?? _photoSideFromOrderPath(currentPath);
-    if (resolvedSide == null) {
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-        content: Text('Could not determine photo type'),
-      ));
-      return;
-    }
-
-    // The app's own camera, not the phone's camera app.
-    final picked = await captureInAppPhoto(
-      context,
-      title: 'Replace · ${DraftSaveService.labelForSide(resolvedSide)}',
-    );
-    if (picked == null || !mounted) return;
-
-    final folderKey = order['orderId'] as String;
-    final bareOrderId = order['bareOrderId'] as String? ?? folderKey;
-    final ok = await _storage.updateOrderPhoto(
-      folderKey: folderKey,
-      bareOrderId: bareOrderId,
-      mode: mode,
-      side: resolvedSide,
-      newPhoto: picked,
-    );
-    // The camera's temp copy is no longer needed (savePhoto wrote its own).
-    try {
-      await File(picked.path).delete();
-    } catch (_) {}
-    if (!mounted) return;
-    if (ok) {
-      await _reloadOrder();
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content: Text('${resolvedSide.name} photo replaced'),
-        duration: const Duration(seconds: 2),
-      ));
-    } else {
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-        content: Text('Replace failed'),
-      ));
-    }
-  }
-
-  Future<void> _removeOrderPhoto(String currentPath, PhotoSide? side) async {
-    final mode = _mode;
-    if (mode == null) return;
-    final resolvedSide = side ?? _photoSideFromOrderPath(currentPath);
-    if (resolvedSide == null) {
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-        content: Text('Could not determine photo type'),
-      ));
-      return;
-    }
-
-    final ok = await _confirmRemovePhoto(context, resolvedSide.name);
-    if (!ok || !mounted) return;
-
-    final folderKey = order['orderId'] as String;
-    final bareOrderId = order['bareOrderId'] as String? ?? folderKey;
-    final removed = await _storage.updateOrderPhoto(
-      folderKey: folderKey,
-      bareOrderId: bareOrderId,
-      mode: mode,
-      side: resolvedSide,
-      remove: true,
-    );
-    if (!mounted) return;
-    if (removed) {
-      await _reloadOrder();
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content: Text('${resolvedSide.name} photo removed'),
-        duration: const Duration(seconds: 2),
-      ));
-    } else {
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-        content: Text('Remove failed'),
-      ));
-    }
-  }
-
-  /// Show a bottom sheet letting the user re-tag this photo to any of the
-  /// 5 canonical sides. Handles the collision case (swap names) so we never
-  /// overwrite or lose a photo.
-  Future<void> _showRenameSheet(String currentPath) async {
-    final currentSide = _sideFromPath(currentPath);
-    const sides = ['label', 'contents', 'front', 'back', 'serial'];
-    final newSide = await showModalBottomSheet<String>(
-      context: context,
-      backgroundColor: Colors.transparent,
-      builder: (ctx) => RfGlassSheet(
-        child: SafeArea(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Padding(
-                padding: const EdgeInsets.only(top: 12),
-                child: Container(width: 36, height: 4, decoration: BoxDecoration(color: RfColors.glassBorder(0.2), borderRadius: BorderRadius.circular(2))),
-              ),
-              const Padding(
-                padding: EdgeInsets.fromLTRB(20, 16, 20, 4),
-                child: Align(
-                  alignment: Alignment.centerLeft,
-                  child: Text('Re-tag this photo', style: TextStyle(color: RfColors.textPrimary, fontSize: 16, fontWeight: FontWeight.bold)),
-                ),
-              ),
-              const Padding(
-                padding: EdgeInsets.fromLTRB(20, 0, 20, 12),
-                child: Align(
-                  alignment: Alignment.centerLeft,
-                  child: Text('If another photo already uses this tag, the two will be swapped.', style: TextStyle(color: RfColors.textSecondary, fontSize: 12)),
-                ),
-              ),
-              ...sides.map((s) {
-                final isCurrent = s == currentSide;
-                return _SheetActionTile(
-                  icon: isCurrent ? Icons.radio_button_checked : Icons.radio_button_unchecked,
-                  iconColor: isCurrent ? RfColors.amber : RfColors.textSecondary,
-                  title: s.toUpperCase(),
-                  titleColor: isCurrent ? RfColors.amber : Colors.white,
-                  titleWeight: isCurrent ? FontWeight.bold : FontWeight.normal,
-                  trailing: isCurrent ? const Text('current', style: TextStyle(color: RfColors.textSecondary, fontSize: 11)) : null,
-                  onTap: isCurrent ? null : () => Navigator.pop(ctx, s),
-                );
-              }),
-              const SizedBox(height: 8),
-              Padding(
-                padding: const EdgeInsets.fromLTRB(20, 0, 20, 16),
-                child: GestureDetector(
-                  onTap: () => Navigator.pop(ctx),
-                  child: Container(
-                    width: double.infinity,
-                    padding: const EdgeInsets.symmetric(vertical: 12),
-                    decoration: BoxDecoration(
-                      color: Colors.white10,
-                      borderRadius: BorderRadius.circular(10),
-                    ),
-                    child: const Center(child: Text('Cancel', style: TextStyle(color: RfColors.textSecondary))),
-                  ),
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-    if (newSide == null || newSide == currentSide) return;
-    await _renamePhotoFile(currentPath, newSide);
-  }
-
-  Future<void> _syncMetaAfterPhotoPaths() async {
-    final mode = _mode;
-    if (mode == null) return;
-    final folderKey = order['orderId'] as String;
-    final bareOrderId = order['bareOrderId'] as String? ?? folderKey;
-    final session = await _storage.sessionFromOrderFolder(
-      folderKey: folderKey,
-      bareOrderId: bareOrderId,
-      mode: mode,
-    );
-    if (session != null) {
-      await _storage.writeMetaJson(session);
-    }
-  }
-
-  /// Rename the file from `_oldSide.jpg` → `_newSide.jpg`. Swaps with any
-  /// existing photo that already has the target side. Then reloads the order.
-  Future<void> _renamePhotoFile(String currentPath, String newSide) async {
-    try {
-      final file = File(currentPath);
-      if (!await file.exists()) return;
-
-      final dir = file.parent.path;
-      final filename = currentPath.split(Platform.pathSeparator).last;
-      final base = filename.replaceAll(RegExp(r'\.(jpg|jpeg|png)$', caseSensitive: false), '');
-      final ext = filename.substring(base.length);
-      final parts = base.split('_');
-      parts[parts.length - 1] = newSide;
-      final newFilename = '${parts.join('_')}$ext';
-      final newPath = '$dir/$newFilename';
-
-      if (newPath == currentPath) return;
-
-      final targetFile = File(newPath);
-      if (await targetFile.exists()) {
-        // Collision — swap via temp
-        final tempPath = '$newPath.swap';
-        await targetFile.rename(tempPath);
-        await file.rename(newPath);
-        await File(tempPath).rename(currentPath);
-      } else {
-        await file.rename(newPath);
-      }
-
-      await _syncMetaAfterPhotoPaths();
-      await _reloadOrder();
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content: Text('Re-tagged to $newSide'),
-        duration: const Duration(seconds: 2),
-      ));
-    } catch (e) {
-      debugPrint('Rename photo failed: $e');
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-          content: Text('Rename failed: $e'),
-          duration: const Duration(seconds: 3),
-        ));
-      }
-    }
-  }
-
-  Future<void> _showEditOrderSheet() async {
-    final folderKey = order['orderId'] as String;
-    final bareId = order['bareOrderId'] as String? ?? FileNamingService.bareOrderIdFromFolder(folderKey);
-    final mode = _mode;
-    if (mode == null) return;
-
-    final meta = await _storage.readMetaJson(folderKey, bareOrderId: bareId);
-    QCVerdict? currentVerdict;
-    final verdictStr = meta?['verdict'] as String?;
-    if (verdictStr != null) {
-      for (final v in QCVerdict.values) {
-        if (v.name == verdictStr) {
-          currentVerdict = v;
-          break;
-        }
-      }
-    }
-
-    // The sub-reason stored under the current main reason — only one that
-    // belongs to it counts (a stale or legacy value under another verdict, e.g.
-    // the old DAMAGED + DIFFERENT pair, is not shown as a pick).
-    QCSubReason? currentSub;
-    final storedSubNames = meta?['qc_sub_reasons'];
-    if (storedSubNames is List && currentVerdict != null) {
-      for (final r in currentVerdict.subReasonChoices) {
-        if (storedSubNames.contains(r.name)) {
-          currentSub = r;
-          break;
-        }
-      }
-    }
-
-    final orderCtrl = TextEditingController(text: bareId);
-    // Kept exactly as typed or dictated while the field is in use (changing it
-    // under the keyboard switches Gboard's voice typing off); tidied into its
-    // real shape - 407-1234567-1234567 - when the field is left, and again on
-    // save (OrderIdFormat.clean), so spoken digits never reach a folder name
-    // as underscores.
-    final orderFocus = FocusNode();
-    orderFocus.addListener(() {
-      if (orderFocus.hasFocus) return;
-      final cleaned = OrderIdFormat.clean(orderCtrl.text);
-      if (orderCtrl.text != cleaned) {
-        orderCtrl.value = TextEditingValue(
-          text: cleaned,
-          selection: TextSelection.collapsed(offset: cleaned.length),
-        );
-      }
-    });
-    final originalAwb = (meta?['awb'] as String? ?? '').trim();
-    final awbCtrl = TextEditingController(text: originalAwb);
-    // The AWB is kept exactly as typed or dictated while the field is in use
-    // (changing it under the keyboard switches Gboard's voice typing off) and
-    // tidied - CAPITALS, letters + digits - when the field is left.
-    final awbFocus = FocusNode();
-    awbFocus.addListener(() {
-      if (awbFocus.hasFocus) return;
-      final canonical = AwbFormat.canonical(awbCtrl.text);
-      if (awbCtrl.text != canonical) {
-        awbCtrl.value = TextEditingValue(
-          text: canonical,
-          selection: TextSelection.collapsed(offset: canonical.length),
-        );
-      }
-    });
-    final originalRemarks = (meta?['remarks'] as String? ?? '').trim();
-    final remarksCtrl = TextEditingController(text: originalRemarks);
-    QCVerdict? selectedVerdict = currentVerdict;
-    QCSubReason? selectedSub = currentSub;
-    final originalStartedAt =
-        DateTime.tryParse(meta?['session_started_at'] as String? ?? '') ?? DateTime.now();
-    DateTime selectedStartedAt = originalStartedAt;
-
-    if (!mounted) return;
-    String? saveError;
-    final saved = await showModalBottomSheet<String>(
-      context: context,
-      isScrollControlled: true,
-      // Below the status bar; RfSheetBody keeps the buttons above the
-      // navigation bar and the keyboard, and scrolls when space runs out.
-      useSafeArea: true,
-      backgroundColor: Colors.transparent,
-      builder: (ctx) {
-        return RfGlassSheet(
-          child: RfSheetBody(
-          child: StatefulBuilder(
-            builder: (ctx, setSheetState) {
-              // An RT AWB may be blank, but a typed one needs at least 12
-              // digits (awbAllowsSave). An untouched older value is left alone,
-              // so a legacy order whose AWB is in another format can still have
-              // its Order ID / verdict / time corrected; only a CHANGED value
-              // has to meet the rule.
-              final rtAwbBlocked = mode == CaptureMode.rt &&
-                  AwbFormat.canonical(awbCtrl.text) != originalAwb &&
-                  !awbAllowsSave(mode, AwbFormat.canonical(awbCtrl.text));
-              // Sub-reasons exist only under DAMAGED and DIFFERENT. Moving an
-              // order to one of them needs a pick (the old sub-reason belongs
-              // to another main reason); an untouched legacy order without
-              // one can still be edited.
-              final subChoices = mode == CaptureMode.rt
-                  ? (selectedVerdict?.subReasonChoices ?? const <QCSubReason>[])
-                  : const <QCSubReason>[];
-              final subMissing = subChoices.isNotEmpty &&
-                  selectedSub == null &&
-                  selectedVerdict != currentVerdict;
-              return Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  const Text(
-                    'Edit order',
-                    style: TextStyle(color: RfColors.textPrimary, fontSize: 18, fontWeight: FontWeight.w700),
-                  ),
-                  const SizedBox(height: 16),
-                  TextField(
-                    controller: orderCtrl,
-                    focusNode: orderFocus,
-                    style: const TextStyle(color: RfColors.textPrimary, fontFamily: 'monospace'),
-                    // Full Gboard with the voice mic (suggestions on).
-                    keyboardType: TextInputType.text,
-                    autocorrect: false,
-                    textInputAction: TextInputAction.next,
-                    onChanged: (_) => setSheetState(() => saveError = null),
-                    decoration: InputDecoration(
-                      labelText: 'Order ID',
-                      labelStyle: const TextStyle(color: RfColors.textSecondary),
-                      // Not blocking (an AWB-named order is legitimate), but a
-                      // typo here hides the order from every other system.
-                      helperText: _orderIdLooksOff(orderCtrl.text, bareId)
-                          ? "Doesn't look like an Order ID (407-1234567-1234567 or RF-YYMMDD-NNNN) - check it"
-                          : null,
-                      helperMaxLines: 2,
-                      helperStyle: const TextStyle(color: RfColors.amber, fontSize: 11, fontWeight: FontWeight.w600),
-                      enabledBorder: OutlineInputBorder(borderSide: BorderSide(color: RfColors.border)),
-                      focusedBorder: OutlineInputBorder(borderSide: BorderSide(color: RfColors.action)),
-                    ),
-                  ),
-                  const SizedBox(height: 12),
-                  TextField(
-                    controller: awbCtrl,
-                    focusNode: awbFocus,
-                    style: const TextStyle(color: RfColors.textPrimary, fontFamily: 'monospace'),
-                    // Same as the label screen: English keyboard, capitals,
-                    // letters and digits only — RT now takes courier AWBs
-                    // with letters (India Post, DTDC, ...), which a number
-                    // keyboard could not type.
-                    keyboardType: TextInputType.text,
-                    textCapitalization: TextCapitalization.characters,
-                    autocorrect: false,
-                    textInputAction: mode == CaptureMode.rt ? TextInputAction.next : TextInputAction.done,
-                    onChanged: (_) => setSheetState(() => saveError = null),
-                    decoration: InputDecoration(
-                      labelText: 'AWB / tracking (optional)',
-                      labelStyle: const TextStyle(color: RfColors.textSecondary),
-                      errorText: rtAwbBlocked
-                          ? 'Needs 12+ digits, or India Post / DTDC / Shadowfax / Ekart / Xpressbees format — or leave it blank'
-                          : null,
-                      errorMaxLines: 3,
-                      enabledBorder: const OutlineInputBorder(borderSide: BorderSide(color: RfColors.border)),
-                      focusedBorder: const OutlineInputBorder(borderSide: BorderSide(color: RfColors.action)),
-                    ),
-                  ),
-                  const SizedBox(height: 12),
-                  Text('Capture date & time', style: TextStyle(color: RfColors.textSecondary, fontSize: 12)),
-                  const SizedBox(height: 6),
-                  InkWell(
-                    borderRadius: BorderRadius.circular(8),
-                    onTap: () async {
-                      final pickedDate = await showDatePicker(
-                        context: ctx,
-                        initialDate: selectedStartedAt,
-                        firstDate: DateTime(2020),
-                        lastDate: DateTime.now(),
-                      );
-                      if (pickedDate == null || !ctx.mounted) return;
-                      final pickedTime = await showTimePicker(
-                        context: ctx,
-                        initialTime: TimeOfDay.fromDateTime(selectedStartedAt),
-                      );
-                      if (pickedTime == null) return;
-                      setSheetState(() {
-                        selectedStartedAt = DateTime(
-                          pickedDate.year, pickedDate.month, pickedDate.day,
-                          pickedTime.hour, pickedTime.minute,
-                        );
-                      });
-                    },
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 14),
-                      decoration: BoxDecoration(
-                        border: Border.all(color: RfColors.border),
-                        borderRadius: BorderRadius.circular(8),
-                      ),
-                      child: Row(
-                        children: [
-                          Expanded(
-                            child: Text(
-                              DateFormat('dd MMM yyyy, HH:mm').format(selectedStartedAt),
-                              style: const TextStyle(color: RfColors.textPrimary, fontFamily: 'monospace'),
-                            ),
-                          ),
-                          const Icon(Icons.edit_calendar_outlined, size: 16, color: RfColors.textSecondary),
-                        ],
-                      ),
-                    ),
-                  ),
-                  if (mode == CaptureMode.rt) ...[
-                    const SizedBox(height: 12),
-                    TextField(
-                      key: const ValueKey('edit_remarks_field'),
-                      controller: remarksCtrl,
-                      style: const TextStyle(color: RfColors.textPrimary),
-                      keyboardType: TextInputType.multiline,
-                      textCapitalization: TextCapitalization.sentences,
-                      minLines: 2,
-                      maxLines: 4,
-                      maxLength: 300,
-                      decoration: const InputDecoration(
-                        labelText: 'Remarks (optional) — what is actually different?',
-                        labelStyle: TextStyle(color: RfColors.textSecondary),
-                        counterText: '',
-                        alignLabelWithHint: true,
-                        enabledBorder: OutlineInputBorder(borderSide: BorderSide(color: RfColors.border)),
-                        focusedBorder: OutlineInputBorder(borderSide: BorderSide(color: RfColors.action)),
-                      ),
-                    ),
-                  ],
-                  if (mode == CaptureMode.rt) ...[
-                    const SizedBox(height: 16),
-                    const Text('QC verdict', style: TextStyle(color: RfColors.textSecondary, fontSize: 12)),
-                    const SizedBox(height: 8),
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
-                      children: QCVerdict.values.map((v) {
-                        final active = selectedVerdict == v;
-                        return RfChip(
-                          label: v.name,
-                          active: active,
-                          onPressed: () => setSheetState(() {
-                            selectedVerdict = v;
-                            // A sub-reason follows its main reason only.
-                            if (!v.subReasonChoices.contains(selectedSub)) selectedSub = null;
-                          }),
-                        );
-                      }).toList(),
-                    ),
-                    if (subChoices.isNotEmpty) ...[
-                      const SizedBox(height: 12),
-                      const Text('Sub-reason', style: TextStyle(color: RfColors.textSecondary, fontSize: 12)),
-                      const SizedBox(height: 8),
-                      Wrap(
-                        spacing: 8,
-                        runSpacing: 8,
-                        children: subChoices.map((r) {
-                          return RfChip(
-                            label: r.shortLabel,
-                            active: selectedSub == r,
-                            onPressed: () => setSheetState(() => selectedSub = r),
-                          );
-                        }).toList(),
-                      ),
-                      if (subMissing)
-                        const Padding(
-                          padding: EdgeInsets.only(top: 6),
-                          child: Text(
-                            'Pick a sub-reason to save',
-                            style: TextStyle(color: RfColors.warning, fontSize: 12),
-                          ),
-                        ),
-                    ],
-                  ],
-                  // A failed save is explained here, in the sheet — a
-                  // SnackBar would appear behind it.
-                  if (saveError != null)
-                    Padding(
-                      padding: const EdgeInsets.only(top: 12),
-                      child: Text(
-                        saveError!,
-                        style: const TextStyle(color: RfColors.error, fontSize: 13),
-                      ),
-                    ),
-                  const SizedBox(height: 20),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: RfButton.secondary(
-                          label: 'Cancel',
-                          onPressed: () => Navigator.pop(ctx),
-                        ),
-                      ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: RfButton.service(
-                          label: _savingEdit ? 'Saving...' : 'Save',
-                          onPressed: (_savingEdit ||
-                                  rtAwbBlocked ||
-                                  subMissing ||
-                                  OrderIdFormat.clean(orderCtrl.text).isEmpty)
-                              ? null
-                              : () async {
-                                  setSheetState(() {
-                                    _savingEdit = true;
-                                    saveError = null;
-                                  });
-                                  try {
-                                    final newPath = await _storage.updateOrderMetadata(
-                                      folderKey: folderKey,
-                                      newBareOrderId: OrderIdFormat.clean(orderCtrl.text),
-                                      awb: AwbFormat.canonical(awbCtrl.text),
-                                      verdict: mode == CaptureMode.rt ? selectedVerdict : null,
-                                      subReasons: mode == CaptureMode.rt && selectedSub != null
-                                          ? [selectedSub!]
-                                          : null,
-                                      newSessionStartedAt: selectedStartedAt == originalStartedAt
-                                          ? null
-                                          : selectedStartedAt,
-                                      remarks: mode == CaptureMode.rt &&
-                                              remarksCtrl.text.trim() != originalRemarks
-                                          ? remarksCtrl.text.replaceAll(RegExp(r'\s+'), ' ').trim()
-                                          : null,
-                                    );
-                                    if (ctx.mounted) Navigator.pop(ctx, newPath);
-                                  } catch (e) {
-                                    if (!ctx.mounted) return;
-                                    setSheetState(() {
-                                      _savingEdit = false;
-                                      saveError = _editErrorText(e);
-                                    });
-                                  }
-                                },
-                        ),
-                      ),
-                    ],
-                  ),
-                ],
-              );
-            },
-          ),
-        ),
-        );
-      },
-    );
-
-    orderCtrl.dispose();
-    orderFocus.dispose();
-    awbCtrl.dispose();
-    awbFocus.dispose();
-    remarksCtrl.dispose();
-
-    if (saved != null && mounted) {
-      final newKey = saved.split(Platform.pathSeparator).last;
-      final all = await _storage.listOrders();
-      final fresh = all.firstWhere(
-        (o) => o['orderId'] == newKey,
-        orElse: () => order,
-      );
-      setState(() {
-        order = Map<String, dynamic>.from(fresh);
-        _savingEdit = false;
-      });
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-        content: Text('Order updated'),
-        duration: Duration(seconds: 2),
-      ));
-    } else if (mounted) {
-      setState(() => _savingEdit = false);
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final orderId = order['orderId'] as String;
-    final videoPath = order['videoPath'] as String?;
-    final photoPaths = (order['photoPaths'] as List).cast<String>();
-    final sizeMb = ((order['sizeBytes'] as int) / (1024 * 1024)).toStringAsFixed(1);
-    final folderPath = order['folderPath'] as String;
-    final bareId = order['bareOrderId'] as String? ?? orderId;
-
-    return RfGlassScaffold(
-      appBar: RfGlassAppBar(
-        titleWidget: Text(orderId, style: const TextStyle(color: RfColors.textPrimary, fontSize: 14, fontFamily: 'monospace')),
-        actions: [
-          RfIconButton(
-            icon: Icons.edit_outlined,
-            tooltip: 'Edit order',
-            size: 40,
-            onPressed: _showEditOrderSheet,
-          ),
-          const SizedBox(width: 12),
-        ],
-      ),
-      body: ListView(
-        padding: const EdgeInsets.all(16),
-        // A zoomed video is panned with one finger; the page must not scroll
-        // under it.
-        physics: _videoZoomed ? const NeverScrollableScrollPhysics() : null,
-        children: [
-          RfGlassContainer(
-            blurEnabled: false,
-            padding: const EdgeInsets.all(14),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text('Order ID', style: TextStyle(color: RfColors.textSecondary, fontSize: 11)),
-                const SizedBox(height: 4),
-                Text(bareId, style: const TextStyle(color: RfColors.textPrimary, fontSize: 15, fontFamily: 'monospace', fontWeight: FontWeight.w600)),
-                const SizedBox(height: 12),
-                RfButton.secondary(
-                  label: 'Edit order ID, AWB, QC',
-                  icon: Icons.edit_outlined,
-                  accentColor: RfColors.action,
-                  onPressed: _showEditOrderSheet,
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 16),
-          // Video player
-          if (videoPath != null) ...[
-            const _SectionLabel('Video'),
-            const SizedBox(height: 8),
-            RfVideoPlayer(
-              path: videoPath,
-              onZoomChanged: (z) {
-                if (mounted) setState(() => _videoZoomed = z);
-              },
-            ),
-            const SizedBox(height: 6),
-            Align(
-              alignment: Alignment.centerRight,
-              child: RfButton.secondary(
-                icon: Icons.copy,
-                label: videoPath.split(Platform.pathSeparator).last,
-                size: RfButtonSize.small,
-                onPressed: () {
-                  Clipboard.setData(ClipboardData(text: videoPath));
-                  ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-                    content: Text('Video path copied'),
-                    duration: Duration(seconds: 2),
-                  ));
-                },
-              ),
-            ),
-            const SizedBox(height: 16),
-          ],
-
-          // Photos
-          if (photoPaths.isNotEmpty) ...[
-            const _SectionLabel('Photos'),
-            const SizedBox(height: 4),
-            const Text(
-              'Tap to view · Long-press to edit',
-              style: TextStyle(color: RfColors.textSecondary, fontSize: 11),
-            ),
-            const SizedBox(height: 8),
-            GridView.count(
-              shrinkWrap: true,
-              physics: const NeverScrollableScrollPhysics(),
-              crossAxisCount: 2,
-              mainAxisSpacing: 8,
-              crossAxisSpacing: 8,
-              children: photoPaths.map((p) {
-                final side = _sideFromPath(p);
-                return GestureDetector(
-                  onTap: () => _openPhoto(context, p, photoPaths),
-                  onLongPress: () => _handlePhotoAction(p),
-                  child: Stack(
-                    children: [
-                      Positioned.fill(
-                        child: ClipRRect(
-                          borderRadius: BorderRadius.circular(10),
-                          child: Image.file(File(p), fit: BoxFit.cover,
-                              errorBuilder: (_, __, ___) => Container(color: Colors.black, child: const Icon(Icons.broken_image, color: Colors.white24))),
-                        ),
-                      ),
-                      // Side-tag chip — shows current label, tap-to-retag hint
-                      Positioned(
-                        left: 6, bottom: 6,
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                          decoration: BoxDecoration(
-                            color: Colors.black.withAlpha(180),
-                            borderRadius: BorderRadius.circular(6),
-                          ),
-                          child: Row(mainAxisSize: MainAxisSize.min, children: [
-                            const Icon(Icons.label_outline, color: RfColors.amber, size: 11),
-                            const SizedBox(width: 4),
-                            Text(
-                              side.toUpperCase(),
-                              style: const TextStyle(color: RfColors.textPrimary, fontSize: 10, fontWeight: FontWeight.w700, letterSpacing: 0.5),
-                            ),
-                          ]),
-                        ),
-                      ),
-                    ],
-                  ),
-                );
-              }).toList(),
-            ),
-            const SizedBox(height: 20),
-          ],
-
-          // Folder info
-          const _SectionLabel('Folder'),
-          const SizedBox(height: 8),
-          RfGlassContainer(
-            blurEnabled: false,
-            padding: const EdgeInsets.all(12),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(folderPath, style: const TextStyle(color: RfColors.textSecondary, fontSize: 11, fontFamily: 'monospace')),
-                const SizedBox(height: 6),
-                Text('Total: $sizeMb MB', style: const TextStyle(color: RfColors.textSecondary, fontSize: 11)),
-                const SizedBox(height: 8),
-                RfButton.secondary(
-                  icon: Icons.copy,
-                  label: 'Copy folder path',
-                  size: RfButtonSize.small,
-                  onPressed: () {
-                    Clipboard.setData(ClipboardData(text: folderPath));
-                    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-                      content: Text('Folder path copied'),
-                      duration: Duration(seconds: 2),
-                    ));
-                  },
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 32),
-
-          // Delete
-          RfButton.danger(
-            icon: Icons.delete_outline,
-            label: 'Delete this order',
-            onPressed: () async {
-              final ok = await showDialog<bool>(
-                context: context,
-                builder: (ctx) => RfGlassDialog(
-                  child: AlertDialog(
-                    backgroundColor: Colors.transparent,
-                    elevation: 0,
-                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(RfRadius.lg)),
-                    title: const Text('Delete order?', style: TextStyle(color: RfColors.textPrimary)),
-                    content: Text(
-                      'Permanently delete order $orderId\n(video + ${photoPaths.length} photos)?\n\nThis cannot be undone.',
-                      style: const TextStyle(color: RfColors.textSecondary, fontSize: 13),
-                    ),
-                    actions: [
-                      RfButton.secondary(label: 'Cancel', onPressed: () => Navigator.pop(ctx, false)),
-                      RfButton.danger(label: 'Delete', onPressed: () => Navigator.pop(ctx, true)),
-                    ],
-                  ),
-                ),
-              );
-              if (ok == true && context.mounted) {
-                final storage = LocalStorageService();
-                final deleted = await storage.deleteOrder(orderId);
-                if (deleted && context.mounted) {
-                  Navigator.pop(context);
-                  ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-                    content: Text('Order deleted'),
-                    duration: Duration(seconds: 2),
-                  ));
-                }
-              }
-            },
-          ),
-          const SizedBox(height: 32),
-        ],
-      ),
-    );
-  }
-
-  void _openPhoto(BuildContext context, String path, List<String> all) {
-    showDialog<void>(
-      context: context,
-      barrierColor: Colors.black,
-      builder: (_) => _PhotoViewer(initialPath: path, allPaths: all),
-    );
-  }
-}
-
-// ─── Photo viewer (fullscreen) ─────────────────────────────────────────
-
-class _PhotoViewer extends StatefulWidget {
-  final String initialPath;
-  final List<String> allPaths;
-  const _PhotoViewer({required this.initialPath, required this.allPaths});
-
-  @override
-  State<_PhotoViewer> createState() => _PhotoViewerState();
-}
-
-class _PhotoViewerState extends State<_PhotoViewer> {
-  late PageController _ctrl;
-  late int _current;
-  late List<TransformationController> _zoomCtrls;
-  bool _zoomed = false;
-
-  @override
-  void initState() {
-    super.initState();
-    _current = widget.allPaths.indexOf(widget.initialPath).clamp(0, widget.allPaths.length - 1);
-    _ctrl = PageController(initialPage: _current);
-    _zoomCtrls = List.generate(widget.allPaths.length, (_) => TransformationController());
-    _zoomCtrls[_current].addListener(_onZoomChanged);
-  }
-
-  void _onZoomChanged() {
-    final scale = _zoomCtrls[_current].value.getMaxScaleOnAxis();
-    final zoomed = scale > 1.01;
-    if (zoomed != _zoomed) setState(() => _zoomed = zoomed);
-  }
-
-  void _attachZoomListener(int index) {
-    for (var i = 0; i < _zoomCtrls.length; i++) {
-      _zoomCtrls[i].removeListener(_onZoomChanged);
-    }
-    _zoomCtrls[index].addListener(_onZoomChanged);
-    _onZoomChanged();
-  }
-
-  void _resetZoom(int index) {
-    _zoomCtrls[index].value = Matrix4.identity();
-  }
-
-  void _toggleZoom(int index) {
-    final ctrl = _zoomCtrls[index];
-    final scale = ctrl.value.getMaxScaleOnAxis();
-    if (scale > 1.01) {
-      ctrl.value = Matrix4.identity();
-    } else {
-      ctrl.value = Matrix4.diagonal3Values(2.5, 2.5, 1.0);
-    }
-  }
-
-  @override
-  void dispose() {
-    for (final c in _zoomCtrls) {
-      c.removeListener(_onZoomChanged);
-      c.dispose();
-    }
-    _ctrl.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: Colors.black,
-      body: Stack(
-        children: [
-          PageView.builder(
-            controller: _ctrl,
-            itemCount: widget.allPaths.length,
-            physics: _zoomed ? const NeverScrollableScrollPhysics() : const PageScrollPhysics(),
-            onPageChanged: (i) {
-              _resetZoom(_current);
-              setState(() => _current = i);
-              _attachZoomListener(i);
-            },
-            itemBuilder: (_, i) => GestureDetector(
-              onDoubleTap: () => _toggleZoom(i),
-              child: InteractiveViewer(
-                transformationController: _zoomCtrls[i],
-                minScale: 1.0,
-                maxScale: 5.0,
-                      child: Center(
-                  child: Image.file(
-                    File(widget.allPaths[i]),
-                    fit: BoxFit.contain,
-                    errorBuilder: (_, __, ___) => const Icon(Icons.broken_image, color: Colors.white24, size: 64),
-                  ),
-                ),
-              ),
-            ),
-          ),
-          // Top bar
-          Positioned(
-            top: 0, left: 0, right: 0,
-            child: SafeArea(
-              child: Padding(
-                padding: const EdgeInsets.all(8),
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    RfIconButton(
-                      icon: Icons.close,
-                      color: RfColors.textPrimary,
-                      size: 40,
-                      onPressed: () => Navigator.pop(context),
-                    ),
-                    Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                      decoration: BoxDecoration(color: Colors.white12, borderRadius: BorderRadius.circular(10)),
-                      child: Text(
-                        '${_current + 1} / ${widget.allPaths.length}',
-                        style: const TextStyle(color: RfColors.textPrimary, fontSize: 12, fontWeight: FontWeight.w600),
-                      ),
-                    ),
-                    const SizedBox(width: 48),
-                  ],
-                ),
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _SectionLabel extends StatelessWidget {
-  final String text;
-  const _SectionLabel(this.text);
-  @override
-  Widget build(BuildContext context) {
-    return Text(
-      text.toUpperCase(),
-      style: const TextStyle(color: RfColors.textSecondary, fontSize: 11, fontWeight: FontWeight.w700, letterSpacing: 1.2),
-    );
-  }
-}
-
-// ─── Draft detail screen ─────────────────────────────────────────────
-//
-// Shows a draft session (1 video + 0-N photos) in the same layout
-// _OrderDetailScreen uses for completed orders: inline video player at
-// the top, then a photo grid. The only thing missing vs orders is the
-// Order ID + Upload state (drafts have neither). Lets the user review
-// what they captured before deciding to delete or to re-enter via the
-// capture flow.
-
-class _DraftDetailScreen extends StatefulWidget {
-  final Map<String, dynamic> session;
-  const _DraftDetailScreen({required this.session});
-  @override
-  State<_DraftDetailScreen> createState() => _DraftDetailScreenState();
-}
-
-class _DraftDetailScreenState extends State<_DraftDetailScreen> {
-  late Map<String, dynamic> session;
-  bool _saving = false;
-  bool _videoZoomed = false;
-  final _storage = LocalStorageService();
-
-  @override
-  void initState() {
-    super.initState();
-    session = Map<String, dynamic>.from(widget.session);
-  }
-
-  void _openPhoto(BuildContext ctx, String path, List<String> all) {
-    showDialog<void>(
-      context: ctx,
-      barrierColor: Colors.black,
-      builder: (_) => _PhotoViewer(initialPath: path, allPaths: all),
-    );
-  }
-
-  Future<void> _handleDraftPhotoAction(String photoPath) async {
-    final fileName = photoPath.split(Platform.pathSeparator).last;
-    final side = DraftSaveService.photoSideFromDraftName(fileName);
-    final sideLabel = side != null ? DraftSaveService.labelForSide(side) : 'photo';
-    final action = await _showPhotoActionSheet(context, sideLabel: sideLabel);
-    if (!mounted || action == null) return;
-
-    switch (action) {
-      case _PhotoAction.replace:
-        await _replaceDraftPhoto(photoPath, side);
-      case _PhotoAction.remove:
-        await _removeDraftPhoto(photoPath);
-      case _PhotoAction.retag:
-        break;
-    }
-  }
-
-  Future<void> _replaceDraftPhoto(String oldPath, PhotoSide? side) async {
-    final modeStr = session['mode'] as String;
-    final mode = modeStr == 'RT' ? CaptureMode.rt : CaptureMode.pk;
-    if (side == null) {
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-        content: Text('Could not determine photo type — remove and recapture instead'),
-      ));
-      return;
-    }
-
-    final shot = await captureInAppPhoto(
-      context,
-      title: 'Replace · ${DraftSaveService.labelForSide(side)}',
-    );
-    if (shot == null || !mounted) return;
-    final String newPath;
-    try {
-      newPath = await DraftSaveService.saveCapturedPhoto(shot, mode, side, _storage);
-    } catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Replace failed: $e')));
-      return;
-    }
-    if (!mounted) return;
-
-    await _storage.deleteDraft(oldPath);
-    if (!mounted) return;
-    setState(() {
-      final photos = session['photoPaths'] as List<String>;
-      final drafts = session['draftPaths'] as List<String>;
-      final pIdx = photos.indexOf(oldPath);
-      if (pIdx >= 0) photos[pIdx] = newPath;
-      final dIdx = drafts.indexOf(oldPath);
-      if (dIdx >= 0) drafts[dIdx] = newPath;
-    });
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-      content: Text('${DraftSaveService.labelForSide(side)} replaced'),
-      duration: const Duration(seconds: 2),
-    ));
-  }
-
-  Future<void> _removeDraftPhoto(String path) async {
-    final fileName = path.split(Platform.pathSeparator).last;
-    final side = DraftSaveService.photoSideFromDraftName(fileName);
-    final label = side != null ? DraftSaveService.labelForSide(side) : 'this';
-    final ok = await _confirmRemovePhoto(context, label);
-    if (!ok || !mounted) return;
-
-    if (await _storage.deleteDraft(path)) {
-      if (!mounted) return;
-      setState(() {
-        (session['photoPaths'] as List<String>).remove(path);
-        (session['draftPaths'] as List<String>).remove(path);
-        session['sizeBytes'] = _sumDraftBytes(session['draftPaths'] as List<String>);
-      });
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-        content: Text('Photo removed'),
-        duration: Duration(seconds: 2),
-      ));
-    }
-  }
-
-  int _sumDraftBytes(List<String> paths) {
-    var total = 0;
-    for (final p in paths) {
-      try {
-        total += File(p).lengthSync();
-      } catch (_) {}
-    }
-    return total;
-  }
-
-  Future<void> _finishSave() async {
-    if (_saving) return;
-    final modeStr = session['mode'] as String;
-    final mode = modeStr == 'RT' ? CaptureMode.rt : CaptureMode.pk;
-    final videoPath = session['videoPath'] as String?;
-    if (videoPath == null) {
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-        content: Text('This draft has no video to save'),
-      ));
-      return;
-    }
-
-    QCVerdict? verdict;
-    List<QCSubReason> subReasons = const [];
-    if (mode == CaptureMode.rt) {
-      final result = await showModalBottomSheet<QcVerdictResult>(
-        context: context,
-        isScrollControlled: true,
-        backgroundColor: Colors.transparent,
-        builder: (_) => const VerdictBottomSheet(),
-      );
-      if (result == null || !mounted) return;
-      verdict = result.verdict;
-      subReasons = result.subReasons;
-    }
-
-    final barcode = await Navigator.of(context).push<Map<String, String?>>(
-      MaterialPageRoute(
-        fullscreenDialog: true,
-        builder: (_) => BarcodeSavePopup(mode: mode),
-      ),
-    );
-    if (barcode == null || barcode['orderId'] == null || !mounted) return;
-
-    var photos = DraftSaveService.mapDraftPhotos(
-      (session['photoPaths'] as List).cast<String>(),
-    );
-
-    var missing = DraftSaveService.missingRequiredPhotos(
-      mode,
-      photos: photos,
-      verdict: verdict,
-    );
-
-    while (missing.isNotEmpty) {
-      if (!mounted) return;
-      final side = missing.first;
-      final capture = await showDialog<bool>(
-        context: context,
-        builder: (ctx) => RfGlassDialog(
-          child: AlertDialog(
-            backgroundColor: Colors.transparent,
-            elevation: 0,
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(RfRadius.lg)),
-            title: const Text('Add photo', style: TextStyle(color: RfColors.textPrimary)),
-            content: Text(
-              'Capture ${DraftSaveService.labelForSide(side)} for this $modeStr shipment.',
-              style: const TextStyle(color: RfColors.textSecondary, fontSize: 13),
-            ),
-            actions: [
-              RfButton.secondary(label: 'Cancel', onPressed: () => Navigator.pop(ctx, false)),
-              RfButton.primary(label: 'Capture', onPressed: () => Navigator.pop(ctx, true)),
-            ],
-          ),
-        ),
-      );
-      if (capture != true || !mounted) return;
-      final shot = await captureInAppPhoto(
-        context,
-        title: DraftSaveService.labelForSide(side),
-      );
-      if (shot == null || !mounted) return;
-      final String path;
-      try {
-        path = await DraftSaveService.saveCapturedPhoto(shot, mode, side, _storage);
-      } catch (e) {
-        if (!mounted) return;
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Photo failed: $e')));
-        return;
-      }
-      photos = {...photos, side: path};
-      (session['photoPaths'] as List<String>).add(path);
-      (session['draftPaths'] as List<String>).add(path);
-      missing = DraftSaveService.missingRequiredPhotos(
-        mode,
-        photos: photos,
-        verdict: verdict,
-      );
-    }
-
-    setState(() => _saving = true);
-    try {
-      await DraftSaveService.promoteDraftSession(
-        orderId: barcode['orderId']!,
-        awb: barcode['awb'],
-        mode: mode,
-        videoPath: videoPath,
-        photosBySide: photos,
-        verdict: verdict,
-        subReasons: subReasons,
-        remarks: barcode['remarks'],
-        storage: _storage,
-      );
-      if (!mounted) return;
-      Navigator.pop(context, true);
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content: Text('Saved order ${barcode['orderId']}'),
-      ));
-    } catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content: Text('Save failed: $e'),
-      ));
-    } finally {
-      if (mounted) setState(() => _saving = false);
-    }
-  }
-
-  Future<void> _deleteAll() async {
-    final paths = (session['draftPaths'] as List).cast<String>();
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => RfGlassDialog(
-        child: AlertDialog(
-          backgroundColor: Colors.transparent,
-          elevation: 0,
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(RfRadius.lg)),
-          title: const Text('Delete this draft?', style: TextStyle(color: RfColors.textPrimary)),
-          content: Text(
-            'Permanently delete all ${paths.length} file${paths.length == 1 ? '' : 's'} in this draft session?\n\nThis cannot be undone.',
-            style: const TextStyle(color: RfColors.textSecondary, fontSize: 13),
-          ),
-          actions: [
-            RfButton.secondary(label: 'Cancel', onPressed: () => Navigator.pop(ctx, false)),
-            RfButton.danger(label: 'Delete', onPressed: () => Navigator.pop(ctx, true)),
-          ],
-        ),
-      ),
-    );
-    if (ok != true) return;
-    int deleted = 0;
-    final storage = LocalStorageService();
-    for (final p in paths) {
-      if (await storage.deleteDraft(p)) deleted++;
-    }
-    if (!mounted) return;
-    Navigator.pop(context);  // back to list
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-      content: Text('Deleted $deleted file${deleted == 1 ? '' : 's'}'),
-      duration: const Duration(seconds: 2),
-    ));
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final mode = session['mode'] as String;
-    final videoPath = session['videoPath'] as String?;
-    final photoPaths = (session['photoPaths'] as List).cast<String>();
-    final draftPaths = (session['draftPaths'] as List).cast<String>();
-    final sizeMb = ((session['sizeBytes'] as int) / (1024 * 1024)).toStringAsFixed(1);
-    final modified = DateTime.parse(session['modifiedAt'] as String);
-    final ts = '${modified.day}/${modified.month}/${modified.year} '
-               '${modified.hour.toString().padLeft(2, '0')}:${modified.minute.toString().padLeft(2, '0')}';
-    final hasRecovered = session['hasRecovered'] as bool? ?? false;
-    final accent = mode == 'PK' ? RfColors.pkAccent : RfColors.rtAccent;
-
-    return RfGlassScaffold(
-      appBar: RfGlassAppBar(
-        titleWidget: Row(children: [
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-            decoration: BoxDecoration(color: accent, borderRadius: BorderRadius.circular(6)),
-            child: Text(
-              '$mode DRAFT',
-              style: const TextStyle(color: RfColors.textPrimary, fontSize: 11, fontWeight: FontWeight.w800, letterSpacing: 0.5),
-            ),
-          ),
-          const SizedBox(width: 10),
-          Text(ts, style: const TextStyle(color: RfColors.textSecondary, fontSize: 12)),
-        ]),
-        actions: [
-          RfIconButton(
-            icon: Icons.delete_outline,
-            color: RfColors.error,
-            tooltip: 'Delete all',
-            size: 40,
-            onPressed: _deleteAll,
-          ),
-          const SizedBox(width: 12),
-        ],
-      ),
-      body: ListView(
-        padding: const EdgeInsets.all(16),
-        physics: _videoZoomed ? const NeverScrollableScrollPhysics() : null,
-        children: [
-          // ── Status banner ─────────────────────────────────────────────
-          Container(
-            padding: const EdgeInsets.all(12),
-            decoration: BoxDecoration(
-              color: RfColors.amber.withValues(alpha: 0.2),
-              borderRadius: BorderRadius.circular(10),
-              border: Border.all(color: RfColors.amber.withAlpha(120)),
-            ),
-            child: Row(children: [
-              const Icon(Icons.warning_amber_rounded, color: RfColors.amber, size: 18),
-              const SizedBox(width: 8),
-              const Expanded(
-                child: Text(
-                  'Draft — no Order ID assigned yet. Tap Finish save to promote to a saved order.',
-                  style: TextStyle(color: RfColors.amber, fontSize: 12, fontWeight: FontWeight.w500),
-                ),
-              ),
-            ]),
-          ),
-          if (hasRecovered) ...[
-            const SizedBox(height: 8),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-              decoration: BoxDecoration(color: RfColors.amber.withAlpha(40), borderRadius: BorderRadius.circular(8)),
-              child: Row(children: [
-                const Icon(Icons.restore_rounded, color: RfColors.amber, size: 14),
-                const SizedBox(width: 6),
-                const Text('Recovered from crash', style: TextStyle(color: RfColors.amber, fontSize: 11, fontWeight: FontWeight.w600)),
-              ]),
-            ),
-          ],
-          const SizedBox(height: 16),
-
-          RfButton.primary(
-            label: _saving ? 'Saving...' : 'Finish save',
-            icon: Icons.save_alt_rounded,
-            onPressed: (_saving || videoPath == null) ? null : _finishSave,
-          ),
-          const SizedBox(height: 16),
-
-          // ── Video player ──────────────────────────────────────────────
-          if (videoPath != null) ...[
-            const _SectionLabel('Video'),
-            const SizedBox(height: 8),
-            RfVideoPlayer(
-              path: videoPath,
-              onZoomChanged: (z) {
-                if (mounted) setState(() => _videoZoomed = z);
-              },
-            ),
-            const SizedBox(height: 6),
-            Align(
-              alignment: Alignment.centerRight,
-              child: RfButton.secondary(
-                icon: Icons.copy,
-                label: videoPath.split(Platform.pathSeparator).last,
-                size: RfButtonSize.small,
-                onPressed: () {
-                  Clipboard.setData(ClipboardData(text: videoPath));
-                  ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-                    content: Text('Video path copied'),
-                    duration: Duration(seconds: 2),
-                  ));
-                },
-              ),
-            ),
-            const SizedBox(height: 16),
-          ] else ...[
-            const _SectionLabel('Video'),
-            const SizedBox(height: 8),
-            Container(
-              height: 120,
-              decoration: BoxDecoration(
-                color: Colors.black,
-                borderRadius: BorderRadius.circular(12),
-                border: Border.all(color: Colors.white12),
-              ),
-              child: const Center(
-                child: Text('No video in this session', style: TextStyle(color: RfColors.textMuted, fontSize: 13)),
-              ),
-            ),
-            const SizedBox(height: 16),
-          ],
-
-          // ── Photos grid ───────────────────────────────────────────────
-          if (photoPaths.isNotEmpty) ...[
-            const _SectionLabel('Photos'),
-            const SizedBox(height: 4),
-            const Text(
-              'Tap to view · Long-press to edit',
-              style: TextStyle(color: RfColors.textSecondary, fontSize: 11),
-            ),
-            const SizedBox(height: 8),
-            GridView.count(
-              shrinkWrap: true,
-              physics: const NeverScrollableScrollPhysics(),
-              crossAxisCount: 2,
-              mainAxisSpacing: 8,
-              crossAxisSpacing: 8,
-              children: photoPaths.map((p) {
-                final fileName = p.split(Platform.pathSeparator).last;
-                final side = DraftSaveService.photoSideFromDraftName(fileName);
-                return GestureDetector(
-                  onTap: () => _openPhoto(context, p, photoPaths),
-                  onLongPress: () => _handleDraftPhotoAction(p),
-                  child: Stack(
-                    children: [
-                      Positioned.fill(
-                        child: ClipRRect(
-                          borderRadius: BorderRadius.circular(10),
-                          child: Image.file(File(p), fit: BoxFit.cover,
-                              errorBuilder: (_, __, ___) => Container(color: Colors.black, child: const Icon(Icons.broken_image, color: Colors.white24))),
-                        ),
-                      ),
-                      if (side != null)
-                        Positioned(
-                          left: 6,
-                          bottom: 6,
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                            decoration: BoxDecoration(
-                              color: Colors.black.withAlpha(180),
-                              borderRadius: BorderRadius.circular(6),
-                            ),
-                            child: Text(
-                              side.name.toUpperCase(),
-                              style: const TextStyle(color: RfColors.textPrimary, fontSize: 10, fontWeight: FontWeight.w700, letterSpacing: 0.5),
-                            ),
-                          ),
-                        ),
-                    ],
-                  ),
-                );
-              }).toList(),
-            ),
-            const SizedBox(height: 20),
-          ],
-
-          // ── Files list (debugging / inspection) ───────────────────────
-          const _SectionLabel('Files in this session'),
-          const SizedBox(height: 8),
-          RfGlassContainer(
-            blurEnabled: false,
-            radius: RfRadius.button,
-            padding: const EdgeInsets.all(12),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                for (final p in draftPaths) Padding(
-                  padding: const EdgeInsets.only(bottom: 4),
-                  child: Text(
-                    p.split(Platform.pathSeparator).last,
-                    style: const TextStyle(color: RfColors.textSecondary, fontSize: 10, fontFamily: 'monospace'),
-                  ),
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  '$sizeMb MB total · ${draftPaths.length} file${draftPaths.length == 1 ? '' : 's'}',
-                  style: const TextStyle(color: RfColors.textMuted, fontSize: 11),
-                ),
-              ],
-            ),
-          ),
-        ],
       ),
     );
   }

@@ -11,6 +11,7 @@ import '../theme/rf_colors.dart';
 import '../theme/rf_glass.dart';
 import '../widgets/rf_button.dart';
 import '../widgets/rf_fast_scroller.dart';
+import '../widgets/rf_feedback.dart';
 import 'activity_orders_view.dart';
 
 /// One calendar day of the activity log: the day and its raw log lines.
@@ -299,8 +300,9 @@ class _ActivityLogScreenState extends State<ActivityLogScreen> {
   List<ActivityDayModel> _modelsShown = const [];
 
   DateTime _loadedAt = DateTime.now();
-  String _logPath = '';
   bool _loading = true;
+  bool _failed = false;
+  bool _exporting = false;
 
   bool _searching = false;
   String _query = '';
@@ -322,21 +324,22 @@ class _ActivityLogScreenState extends State<ActivityLogScreen> {
 
   Future<void> _load() async {
     setState(() => _loading = true);
-    ActivityLogSnapshot snapshot;
+    var days = const <ActivityLogDay>[];
+    var failed = false;
     try {
-      snapshot = await widget.loader();
+      days = (await widget.loader()).days;
     } catch (e) {
-      // Never leave the spinner up for ever — show the empty state instead.
+      // Never leave the spinner up for ever — say so and offer another try.
       debugPrint('ActivityLogScreen: loading the log failed: $e');
-      snapshot = (path: _logPath, days: const <ActivityLogDay>[]);
+      failed = true;
     }
     if (!mounted) return;
     setState(() {
-      _logPath = snapshot.path;
-      _days = snapshot.days;
-      _models = [for (final d in snapshot.days) groupActivityDay(d.day, d.lines)];
+      _days = days;
+      _models = [for (final d in days) groupActivityDay(d.day, d.lines)];
       _loadedAt = DateTime.now();
       _loading = false;
+      _failed = failed;
       _narrow();
     });
   }
@@ -379,33 +382,19 @@ class _ActivityLogScreenState extends State<ActivityLogScreen> {
 
   void _setView(ActivityLogView v) {
     if (v == _view) return;
-    HapticFeedback.selectionClick();
     setState(() => _view = v);
-  }
-
-  Future<void> _copyPath() async {
-    await Clipboard.setData(ClipboardData(text: _logPath));
-    if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-      content: Text('Log folder path copied'),
-      duration: Duration(milliseconds: 1600),
-      behavior: SnackBarBehavior.floating,
-    ));
   }
 
   /// Saves the whole log as one `.txt` (Android's save dialog: pick Downloads
   /// or Drive) - the file the office-PC viewer opens.
   Future<void> _exportLog() async {
+    if (_exporting) return;
+    setState(() => _exporting = true);
     final messenger = ScaffoldMessenger.of(context);
-    void say(String text) => messenger.showSnackBar(SnackBar(
-          content: Text(text),
-          duration: const Duration(milliseconds: 2400),
-          behavior: SnackBarBehavior.floating,
-        ));
     try {
       final text = await ActivityLogService.exportAllText();
       if (text.trim().isEmpty) {
-        say('Nothing to export yet');
+        showRfSnackOn(messenger, 'Nothing to export yet');
         return;
       }
       final saved = await FilePicker.platform.saveFile(
@@ -413,9 +402,12 @@ class _ActivityLogScreenState extends State<ActivityLogScreen> {
         fileName: ActivityLogService.exportFileName(),
         bytes: Uint8List.fromList(utf8.encode(text)),
       );
-      if (saved != null) say('Activity log saved');
+      if (saved != null) showRfSnackOn(messenger, 'Activity log saved', tone: RfTone.success);
     } catch (e) {
-      say('Could not save the log');
+      debugPrint('ActivityLogScreen: export failed: $e');
+      showRfSnackOn(messenger, 'Could not save the log. Try again.', tone: RfTone.error);
+    } finally {
+      if (mounted) setState(() => _exporting = false);
     }
   }
 
@@ -430,7 +422,7 @@ class _ActivityLogScreenState extends State<ActivityLogScreen> {
       lastDate: newest,
       helpText: 'Go to date',
     );
-    if (picked == null) return;
+    if (!mounted || picked == null) return;
     _ordersKey.currentState?.jumpToDay(picked);
   }
 
@@ -439,84 +431,80 @@ class _ActivityLogScreenState extends State<ActivityLogScreen> {
   @override
   Widget build(BuildContext context) {
     final hasData = !_loading && (_days?.isNotEmpty ?? false);
+    // On a small phone the keyboard leaves no room for the tabs and chips and
+    // the results as well; they come back when it closes.
+    final keyboard = MediaQuery.viewInsetsOf(context).bottom;
+    final cramped = keyboard > 0 && MediaQuery.sizeOf(context).height - keyboard < 480;
     return RfGlassScaffold(
-      appBar: RfGlassAppBar(
-        title: 'Activity log',
-        actions: [
-          RfIconButton(
-            icon: _searching ? Icons.search_off_rounded : Icons.search_rounded,
-            tooltip: _searching ? 'Close find' : 'Find',
-            size: 40,
-            color: _searching ? RfColors.amber : null,
-            onPressed: hasData ? _toggleSearch : null,
-          ),
-          const SizedBox(width: 8),
-          if (_view == ActivityLogView.orders) ...[
-            RfIconButton(
-              icon: Icons.calendar_month_rounded,
-              tooltip: 'Go to date',
-              size: 40,
-              onPressed: hasData && _modelsShown.isNotEmpty ? _pickDate : null,
-            ),
-            const SizedBox(width: 8),
-          ],
-          RfIconButton(
-            icon: Icons.refresh_rounded,
-            tooltip: 'Refresh',
-            size: 40,
-            onPressed: _loading ? null : _load,
-          ),
-          const SizedBox(width: 8),
-          RfIconButton(
-            icon: Icons.ios_share_rounded,
-            tooltip: 'Export log (.txt)',
-            size: 40,
-            onPressed: hasData ? _exportLog : null,
-          ),
-          if (_view == ActivityLogView.raw) ...[
-            const SizedBox(width: 8),
-            RfIconButton(
-              icon: Icons.copy_rounded,
-              tooltip: 'Copy folder path',
-              size: 40,
-              onPressed: _logPath.isEmpty ? null : _copyPath,
-            ),
-          ],
-          const SizedBox(width: 8),
-        ],
-      ),
+      appBar: _buildAppBar(hasData),
       body: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          if (hasData) _buildControls(),
+          if (hasData) _buildControls(cramped),
           Expanded(child: _buildBody()),
         ],
       ),
     );
   }
 
-  Widget _buildControls() {
+  PreferredSizeWidget _buildAppBar(bool hasData) {
+    return RfGlassAppBar(
+      titleWidget: const FittedBox(
+        fit: BoxFit.scaleDown,
+        alignment: Alignment.centerLeft,
+        child: Text('Activity log', style: TextStyle(fontWeight: FontWeight.w600)),
+      ),
+      actions: [
+        RfIconButton(
+          icon: _searching ? Icons.search_off_rounded : Icons.search_rounded,
+          tooltip: _searching ? 'Close find' : 'Find',
+          color: _searching ? RfColors.action : null,
+          onPressed: hasData ? _toggleSearch : null,
+        ),
+        if (_view == ActivityLogView.orders)
+          RfIconButton(
+            icon: Icons.calendar_month_rounded,
+            tooltip: 'Go to date',
+            onPressed: hasData && _modelsShown.isNotEmpty ? _pickDate : null,
+          ),
+        RfIconButton(
+          icon: Icons.refresh_rounded,
+          tooltip: 'Refresh',
+          onPressed: _loading ? null : _load,
+        ),
+        RfIconButton(
+          icon: Icons.ios_share_rounded,
+          tooltip: 'Export log (.txt)',
+          onPressed: hasData && !_exporting ? _exportLog : null,
+        ),
+        const SizedBox(width: RfSpace.sm),
+      ],
+    );
+  }
+
+  Widget _buildControls(bool cramped) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
-          child: Row(
-            children: [
-              // Two equal halves, so large text sizes cannot push them off the row.
-              Expanded(
-                child: RfChip(label: 'Orders', active: _view == ActivityLogView.orders, onPressed: () => _setView(ActivityLogView.orders)),
+        // Hidden ones stay as empty boxes: moving the search field to another
+        // place in this list would rebuild it and close the keyboard.
+        cramped
+            ? const SizedBox.shrink()
+            : Padding(
+                padding: const EdgeInsets.fromLTRB(RfSpace.page, RfSpace.sm, RfSpace.page, RfSpace.xs),
+                child: RfSegments<ActivityLogView>(
+                  options: const [
+                    (value: ActivityLogView.orders, label: 'Orders', icon: null),
+                    (value: ActivityLogView.raw, label: 'Raw log', icon: null),
+                  ],
+                  selected: _view,
+                  onChanged: _setView,
+                ),
               ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: RfChip(label: 'Raw log', active: _view == ActivityLogView.raw, onPressed: () => _setView(ActivityLogView.raw)),
-              ),
-            ],
-          ),
-        ),
         if (_searching)
           Padding(
-            padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+            key: const ValueKey('activity_search'),
+            padding: const EdgeInsets.fromLTRB(RfSpace.page, 4, RfSpace.page, 4),
             child: TextField(
               controller: _searchCtrl,
               autofocus: true,
@@ -526,41 +514,36 @@ class _ActivityLogScreenState extends State<ActivityLogScreen> {
               onChanged: _setQuery,
               style: const TextStyle(color: RfColors.textPrimary, fontSize: 15),
               decoration: InputDecoration(
-                hintText: _view == ActivityLogView.orders ? 'Order ID, AWB or a word (damaged, failed…)' : 'Search the log lines',
-                hintStyle: const TextStyle(color: RfColors.textMuted, fontSize: 14),
+                hintText: _view == ActivityLogView.orders ? 'Order ID, AWB or a word' : 'Search the log lines',
                 prefixIcon: const Icon(Icons.search_rounded, color: RfColors.textSecondary),
                 suffixIcon: _query.isEmpty
                     ? null
                     : IconButton(
-                        tooltip: 'Clear',
+                        tooltip: 'Clear text',
                         icon: const Icon(Icons.close_rounded, color: RfColors.textSecondary),
                         onPressed: () {
                           _searchCtrl.clear();
                           _setQuery('');
                         },
                       ),
-                filled: true,
-                fillColor: RfColors.card,
-                contentPadding: const EdgeInsets.symmetric(vertical: 14),
-                enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: const BorderSide(color: RfColors.border)),
-                focusedBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: const BorderSide(color: RfColors.amber)),
               ),
             ),
           ),
-        if (_view == ActivityLogView.orders)
-          SizedBox(
-            height: 44,
-            child: ListView(
-              scrollDirection: Axis.horizontal,
-              padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-              children: [
-                for (final f in ActivityFilter.values) ...[
-                  RfChip(label: _filterLabel(f), active: _filter == f, onPressed: () => _setFilter(f)),
-                  const SizedBox(width: 8),
-                ],
-              ],
-            ),
-          ),
+        _view != ActivityLogView.orders || cramped
+            ? const SizedBox.shrink()
+            // No fixed height: a chip needs its whole 48 dp.
+            : SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                padding: const EdgeInsets.symmetric(horizontal: RfSpace.page),
+                child: Row(
+                  children: [
+                    for (final f in ActivityFilter.values) ...[
+                      if (f != ActivityFilter.values.first) const SizedBox(width: 8),
+                      RfChip(label: _filterLabel(f), active: _filter == f, onPressed: () => _setFilter(f)),
+                    ],
+                  ],
+                ),
+              ),
         if (_narrowed) _buildResultLine(),
       ],
     );
@@ -588,16 +571,18 @@ class _ActivityLogScreenState extends State<ActivityLogScreen> {
       noun = count == 1 ? 'line' : 'lines';
     }
     return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 0, 8, 6),
+      padding: const EdgeInsets.only(left: RfSpace.page, right: 8),
       child: Row(
         children: [
           Expanded(
             child: Text(
               count == 0 ? 'Nothing found' : '$count $noun in $days day${days == 1 ? '' : 's'}',
-              style: const TextStyle(color: RfColors.textSecondary, fontSize: 12.5),
+              style: RfType.caption,
             ),
           ),
-          TextButton(
+          RfButton.ghost(
+            label: 'Clear',
+            size: RfButtonSize.small,
             onPressed: () {
               _searchCtrl.clear();
               setState(() {
@@ -606,8 +591,6 @@ class _ActivityLogScreenState extends State<ActivityLogScreen> {
                 _narrow();
               });
             },
-            style: TextButton.styleFrom(minimumSize: const Size(48, 40), foregroundColor: RfColors.info),
-            child: const Text('Clear'),
           ),
         ],
       ),
@@ -615,42 +598,35 @@ class _ActivityLogScreenState extends State<ActivityLogScreen> {
   }
 
   Widget _buildBody() {
-    const spinner = Center(child: CircularProgressIndicator(color: RfColors.textMuted));
     final days = _days;
-    if (_loading || days == null) return spinner;
+    if (_loading || days == null) {
+      return const Center(child: CircularProgressIndicator(color: RfColors.textMuted, semanticsLabel: 'Reading the log'));
+    }
+    if (_failed) {
+      return RfEmptyState(
+        icon: Icons.error_outline_rounded,
+        title: 'Could not read the log',
+        message: 'Your videos and orders are not affected.',
+        actionLabel: 'Try again',
+        actionIcon: Icons.refresh_rounded,
+        onAction: _load,
+      );
+    }
     if (days.isEmpty) {
-      return const Center(
-        child: Text(
-          'No activity logged yet.',
-          style: TextStyle(color: RfColors.textSecondary, fontSize: 13),
-        ),
+      return const RfEmptyState(
+        icon: Icons.receipt_long_rounded,
+        title: 'No activity logged yet',
+        message: 'Record a parcel and its story shows up here.',
       );
     }
     final nothing = _view == ActivityLogView.orders ? _modelsShown.isEmpty : _rawShown.isEmpty;
     if (nothing) {
-      return Center(
-        child: Padding(
-          padding: const EdgeInsets.all(32),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const Icon(Icons.search_off_rounded, color: RfColors.textMuted, size: 44),
-              const SizedBox(height: 12),
-              const Text(
-                'Nothing found',
-                style: TextStyle(color: RfColors.textPrimary, fontSize: 16, fontWeight: FontWeight.w600),
-              ),
-              const SizedBox(height: 6),
-              Text(
-                _query.trim().isEmpty
-                    ? 'No orders match this filter in the last ${ActivityLogService.retentionDays} days.'
-                    : 'Nothing matches "${_query.trim()}". Try a shorter part of the Order ID or AWB.',
-                textAlign: TextAlign.center,
-                style: const TextStyle(color: RfColors.textSecondary, fontSize: 13),
-              ),
-            ],
-          ),
-        ),
+      return RfEmptyState(
+        icon: Icons.search_off_rounded,
+        title: 'Nothing found',
+        message: _query.trim().isEmpty
+            ? 'No orders match this filter in the last ${ActivityLogService.retentionDays} days.'
+            : 'Nothing matches "${_query.trim()}". Try a shorter part of the Order ID or AWB.',
       );
     }
     if (_view == ActivityLogView.orders) {
@@ -660,7 +636,6 @@ class _ActivityLogScreenState extends State<ActivityLogScreen> {
       days: _rawShown,
       measurer: widget.measurer,
       loadedAt: _loadedAt,
-      logPath: _logPath,
     );
   }
 }
@@ -672,13 +647,11 @@ class _RawLogView extends StatefulWidget {
     required this.days,
     required this.measurer,
     required this.loadedAt,
-    required this.logPath,
   });
 
   final List<ActivityLogDay> days;
   final ActivityLogMeasurer measurer;
   final DateTime loadedAt;
-  final String logPath;
 
   @override
   State<_RawLogView> createState() => _RawLogViewState();
@@ -760,23 +733,22 @@ class _RawLogViewState extends State<_RawLogView> {
 
   @override
   Widget build(BuildContext context) {
+    // The page runs under the navigation bar.
+    final safeBottom = MediaQuery.paddingOf(context).bottom;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+        const Padding(
+          padding: EdgeInsets.fromLTRB(RfSpace.page, 4, RfSpace.page, 8),
           child: Text(
-            'Last ${ActivityLogService.retentionDays} days · ${widget.logPath}',
-            style: const TextStyle(color: RfColors.textSecondary, fontSize: 11),
-            maxLines: 3,
-            overflow: TextOverflow.ellipsis,
+            'Last ${ActivityLogService.retentionDays} days · use Export to copy to PC',
+            style: RfType.caption,
           ),
         ),
         Expanded(
           child: Padding(
-            padding: const EdgeInsets.fromLTRB(12, 0, 12, 16),
+            padding: EdgeInsets.fromLTRB(RfSpace.page, 0, RfSpace.page, RfSpace.page + safeBottom),
             child: RfGlassContainer(
-              blurEnabled: false,
               padding: const EdgeInsets.fromLTRB(12, 6, 4, 6),
               child: _content(),
             ),
@@ -984,7 +956,7 @@ class _DayHeader extends StatelessWidget {
                 child: Text(
                   caption,
                   style: TextStyle(
-                    color: RfColors.info.withValues(alpha: 0.75),
+                    color: RfColors.info,
                     fontSize: 11,
                     height: 1.2,
                     letterSpacing: 0.2,

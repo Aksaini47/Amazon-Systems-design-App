@@ -83,23 +83,49 @@ void main() {
     });
   });
 
-  // 2026-12-21: a spoken Order ID ("17190 8611 505 15510") was stored with
-  // underscores - folder 17190_8611_505_15510-RT - so no other system matched
+  group('findNearMatch', () {
+    test('1-3 digits off a packed order is a match, the closest one wins', () {
+      expect(findNearMatch('407-1234567-1234567', {'407-1234567-1234000'})?.distance, 3);
+      expect(
+        findNearMatch('407-1234567-1234567', {'407-1234567-1234000', '407-1234567-1234568'})?.candidate,
+        '407-1234567-1234568',
+      );
+      expect(findNearMatch('407-1234567-1234567', {'407-1234567-1230000'}), isNull);
+    });
+
+    test('a packed order itself is never questioned, whatever else was packed', () {
+      expect(findNearMatch('407-1234567-1234567', {'407-1234567-1234568', '407-1234567-1234567'}), isNull);
+    });
+  });
+
+  group('OrderIdFormat.tooLong - a digit typed or heard twice', () {
+    test('counts digits only, 17 for Amazon and 10 for the website', () {
+      expect(OrderIdFormat.tooLong('407-1234567-1234567'), isFalse);
+      expect(OrderIdFormat.tooLong('407 1234567 1234567 8'), isTrue);
+      expect(OrderIdFormat.tooLong('RF-261104-0004'), isFalse);
+      expect(OrderIdFormat.tooLong('rf 261104 00041'), isTrue);
+      expect(OrderIdFormat.tooLong(''), isFalse);
+      expect(OrderIdFormat.digitCount('RF-2611'), (has: 4, full: 10));
+    });
+  });
+
+  // 2026-12-21: a spoken Order ID ("17142 0735 806 19420") was stored with
+  // underscores - folder 17142_0735_806_19420-RT - so no other system matched
   // it, the dashboard said "not received" and the claim was missed.
   group('OrderIdFormat.clean - the Order ID as it is stored', () {
     test('the incident: spaces / underscores between the digits become the real shape', () {
-      expect(OrderIdFormat.clean('17190 8611 505 15510'), '171-9086115-0515510');
-      expect(OrderIdFormat.clean('17190_8611_505_15510'), '171-9086115-0515510',
+      expect(OrderIdFormat.clean('17142 0735 806 19420'), '171-4207358-0619420');
+      expect(OrderIdFormat.clean('17142_0735_806_19420'), '171-4207358-0619420',
           reason: 'also repairs an id that was already stored the wrong way');
-      expect(OrderIdFormat.clean('  171 9086115 0515510 '), '171-9086115-0515510');
-      expect(OrderIdFormat.clean('171.9086115.0515510'), '171-9086115-0515510');
-      expect(OrderIdFormat.clean('171-9086115-0515510'), '171-9086115-0515510');
-      expect(OrderIdFormat.clean('17190861150515510'), '171-9086115-0515510');
+      expect(OrderIdFormat.clean('  171 4207358 0619420 '), '171-4207358-0619420');
+      expect(OrderIdFormat.clean('171.4207358.0619420'), '171-4207358-0619420');
+      expect(OrderIdFormat.clean('171-4207358-0619420'), '171-4207358-0619420');
+      expect(OrderIdFormat.clean('17142073580619420'), '171-4207358-0619420');
     });
 
     test('the folder name is then the Order ID, never underscores', () {
-      expect(FileNamingService.orderFolderName(OrderIdFormat.clean('17190 8611 505 15510'), CaptureMode.rt),
-          '171-9086115-0515510-RT');
+      expect(FileNamingService.orderFolderName(OrderIdFormat.clean('17142 0735 806 19420'), CaptureMode.rt),
+          '171-4207358-0619420-RT');
     });
 
     test('the website id, spaced or lower case, comes back as RF-YYMMDD-NNNN', () {
@@ -109,10 +135,10 @@ void main() {
     });
 
     test('nothing else is guessed: AWBs and odd ids stay as typed (trimmed)', () {
-      expect(OrderIdFormat.clean('515338122916'), '515338122916', reason: 'a 12-digit AWB');
+      expect(OrderIdFormat.clean('420615738294'), '420615738294', reason: 'a 12-digit AWB');
       expect(OrderIdFormat.clean('EK123456789IN'), 'EK123456789IN');
-      expect(OrderIdFormat.clean('1719086115051551'), '1719086115051551', reason: '16 digits');
-      expect(OrderIdFormat.clean('171 9086115 0515510 1'), '171 9086115 0515510 1', reason: '18 digits');
+      expect(OrderIdFormat.clean('1714207358061942'), '1714207358061942', reason: '16 digits');
+      expect(OrderIdFormat.clean('171 4207358 0619420 1'), '171 4207358 0619420 1', reason: '18 digits');
       expect(OrderIdFormat.clean('RF 2611'), 'RF 2611');
       expect(OrderIdFormat.clean('  '), '');
     });

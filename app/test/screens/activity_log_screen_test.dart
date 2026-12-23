@@ -350,14 +350,23 @@ void main() {
     testWidgets('no logged days shows the empty message', (tester) async {
       phone(tester);
       await open(tester, () async => (path: '/data/logs', days: <ActivityLogDay>[]));
-      expect(find.text('No activity logged yet.'), findsOneWidget);
+      expect(find.text('No activity logged yet'), findsOneWidget);
       expect(find.byType(ListView), findsNothing);
     });
 
-    testWidgets('a log that cannot be read ends in the empty message, not a spinner for ever', (tester) async {
+    testWidgets('a log that cannot be read says so and reads again on Try again', (tester) async {
       phone(tester);
-      await open(tester, () async => throw StateError('disk gone'));
-      expect(find.text('No activity logged yet.'), findsOneWidget);
+      var reads = 0;
+      await open(tester, () async {
+        if (++reads == 1) throw StateError('disk gone');
+        return snapshot();
+      });
+      expect(find.text('Could not read the log'), findsOneWidget);
+      expect(find.text('No activity logged yet'), findsNothing);
+
+      await tester.tap(find.text('Try again'));
+      await tester.pumpAndSettle();
+      expect(find.text(activityDayTitle(today)), findsOneWidget);
     });
 
     testWidgets('refresh reads the log again', (tester) async {

@@ -56,6 +56,22 @@ void main() {
       expect(r!.confidence, greaterThan(0.6));
     });
 
+    test("skips the product's own FNSKU and ASIN barcodes", () {
+      expect(CarrierPatterns.pickAwbFromBarcodes(['X001ABCDEF', 'B0ABCD1234']), isNull);
+      expect(CarrierPatterns.pickAwbFromBarcodes(['X001ABCDEF', '123456789012'])?.value, '123456789012');
+      expect(isAmazonProductCode('X12345678'), isFalse, reason: 'a DTDC AWB');
+    });
+
+    test('a lettered code that fits only the catch-all pattern is a loose match', () {
+      bool loose(String v, {CarrierPattern? hint}) =>
+          CarrierPatterns.pickAwbFromBarcodes([v], hint: hint)!.isLooseMatch(hint: hint);
+      expect(loose('DELR0R1C01A'), isTrue, reason: 'a sort code');
+      expect(loose('DELR0R1C01A', hint: CarrierPatterns.detectCarrierFromText('TRACKON')), isFalse);
+      for (final awb in ['123456789', '9876543210', 'EK123456789IN', 'X12345678', 'SF12345678AB']) {
+        expect(loose(awb), isFalse, reason: awb);
+      }
+    });
+
     test('returns null when only order-id barcodes present', () {
       expect(CarrierPatterns.pickAwbFromBarcodes(['407-1234567-1234567']), isNull);
     });
@@ -65,6 +81,20 @@ void main() {
     test('extracts an AWB-shaped token from OCR text', () {
       final r = CarrierPatterns.findAwbInText('AWB: EK123456789IN Handle with care');
       expect(r?.value, 'EK123456789IN');
+    });
+
+    test('ignores words and product codes that fit a pattern by their letters', () {
+      expect(CarrierPatterns.findAwbInText('DELHIVERY EXPRESSWAY X001ABCDEF'), isNull);
+      expect(CarrierPatterns.findAwbInText('DELHIVERY 1234567890123')?.value, '1234567890123');
+    });
+
+    test('knows an Indian mobile number', () {
+      for (final v in ['9876543210', '6123456789', '919876543210', '09876543210']) {
+        expect(looksLikePhoneNumber(v), isTrue, reason: v);
+      }
+      for (final v in ['4206157382', '420615738294', '98765432101']) {
+        expect(looksLikePhoneNumber(v), isFalse, reason: v);
+      }
     });
 
     test('ignores order ids and short tokens', () {
