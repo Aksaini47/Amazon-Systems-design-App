@@ -36,7 +36,7 @@ class UpdateService {
   /// changelog already display?"; everything before the colon is the
   /// associated release version.
   static const String latestChangelog =
-      '2.1.0+14:36 - Naya matte look, Gallery mein search. Video beech mein ruk jaye to app turant batati hai. Saved order chupchaap replace nahi hota.';
+      '2.1.0+14:37 - - Remarks, video aur photo ki jaankari ab Samvaad tak pahunchti hai\n- Purane saved parcels ki jaankari bhi ek baar apne aap jayegi';
 
   static const _kLastSeenPatchKey = 'shorebird_last_seen_patch_v1';
   static const _kLastSeenBuildKey = 'shorebird_last_seen_build_v1';
