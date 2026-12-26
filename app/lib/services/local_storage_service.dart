@@ -595,17 +595,24 @@ class LocalStorageService {
           ]);
 
   static ({String key, String? awb, DateTime? startedAt}) _readAwb(Directory folder) {
-    final key = baseName(folder.path);
-    var meta = File('${folder.path}/${FileNamingService.metaFileName(FileNamingService.bareOrderIdFromFolder(key))}');
-    if (!meta.existsSync()) {
-      // Renamed by hand: the files in it still have the old Order ID.
-      meta = folder.listSync(followLinks: false).whereType<File>().firstWhere(
-            (f) => f.path.endsWith('_meta.json'),
-            orElse: () => meta,
-          );
-    }
-    final details = _readDetails(meta);
-    return (key: key, awb: _text(details, 'awb'), startedAt: DateTime.tryParse(_text(details, 'session_started_at') ?? ''));
+    final details = _readDetails(_metaOf(folder));
+    return (
+      key: baseName(folder.path),
+      awb: _text(details, 'awb'),
+      startedAt: DateTime.tryParse(_text(details, 'session_started_at') ?? ''),
+    );
+  }
+
+  /// The details file of an order folder, which may not exist.
+  static File _metaOf(Directory folder) {
+    final id = FileNamingService.bareOrderIdFromFolder(baseName(folder.path));
+    final meta = File('${folder.path}/${FileNamingService.metaFileName(id)}');
+    if (meta.existsSync()) return meta;
+    // Renamed by hand: the files in it still have the old Order ID.
+    return folder.listSync(followLinks: false).whereType<File>().firstWhere(
+          (f) => f.path.endsWith('_meta.json'),
+          orElse: () => meta,
+        );
   }
 
   /// What a meta.json says; nothing when it is missing or cannot be read.
@@ -1228,6 +1235,7 @@ class LocalStorageService {
         orderId: session.orderId,
         awb: session.awb,
         extra: {'error': '$e'},
+        details: await _recordOf(folder, merged), // then they are at least there
       ));
       throw MetaWriteException(folder.path, e);
     }
@@ -1244,8 +1252,64 @@ class LocalStorageService {
       qc: session.verdict?.name,
       qcSub: session.verdict?.logSubReasons(session.subReasons),
       extra: {'folder': folder.path},
+      details: await _recordOf(folder, merged),
     );
   }
+
+  /// All that is known about a parcel, for the tracker in the cloud (Samvaad
+  /// answers claims from it): its details as in meta.json, but files by name
+  /// instead of by path, then the files in its folder and its earlier saves.
+  /// No files at all in it: the folder could not be read.
+  static Future<Map<String, Object?>> _recordOf(Directory folder, Map<String, dynamic> details) async {
+    Object? byName(Object? value) => switch (value) {
+          final Map<String, dynamic> m => {
+              for (final MapEntry(:key, :value) in m.entries)
+                key: key == 'file' && value is String ? baseName(value) : byName(value),
+            },
+          _ => value,
+        };
+    final files = <Map<String, Object?>>[];
+    final earlier = <String>[];
+    var read = true;
+    try {
+      await for (final e in folder.list(followLinks: false)) {
+        final name = baseName(e.path);
+        if (e is Directory && name.startsWith(FileNamingService.previousPrefix)) earlier.add(name);
+        if (e is! File || name.contains('_meta.json')) continue;
+        files.add({
+          'name': name,
+          'bytes': await fileSize(e.path),
+          if (name.toLowerCase().endsWith('.mp4') && !await isPlayableVideo(e.path)) 'plays': false,
+        });
+      }
+    } catch (e) {
+      read = false;
+      debugPrint('files of ${folder.path} not listed (non-fatal): $e');
+    }
+    return {
+      for (final MapEntry(:key, :value) in details.entries) key: byName(value),
+      if (read) 'files': files..sort((a, b) => '${a['name']}'.compareTo('${b['name']}')),
+      if (earlier.isNotEmpty) 'earlier_saves': earlier..sort(),
+    };
+  }
+
+  /// [_recordOf] for saved orders, by folder name. Read in the background.
+  Future<Map<String, Map<String, Object?>>> parcelRecords(List<String> folderKeys) async =>
+      _readRecordsInBackground((await _ordersDir()).path, folderKeys);
+
+  static Future<Map<String, Map<String, Object?>>> _readRecordsInBackground(String ordersPath, List<String> keys) =>
+      Isolate.run(() async {
+        final out = <String, Map<String, Object?>>{};
+        for (final key in keys) {
+          final folder = Directory('$ordersPath/$key');
+          try {
+            out[key] = await _recordOf(folder, _readDetails(_metaOf(folder)));
+          } catch (e) {
+            debugPrint('order skipped: ${folder.path} ($e)');
+          }
+        }
+        return out;
+      });
 
   /// The seller account the office PC filled in for an earlier save of the
   /// same order: it holds for the new one too.

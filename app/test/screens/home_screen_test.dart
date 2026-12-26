@@ -210,10 +210,10 @@ void main() {
   });
 
   testWidgets('refused file access: the camera opens only when the folder takes files anyway', (t) async {
-    final dir = Directory.systemTemp.createTempSync('rf_refused_');
-    addTearDown(() => dir.deleteSync(recursive: true));
-    final blocker = File('${dir.path}/not_a_folder')..writeAsStringSync('x');
-    FakePhone.install(prefs: {'storage_path': blocker.path.replaceAll(r'\', '/')});
+    final phone = FakePhone.install();
+    final blocker = File('${phone.root.path}/not_a_folder')..writeAsStringSync('x');
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString('storage_path', blocker.path);
     FakePhone.android14();
     final asked = _refuse(granted: {_camera});
     await _open(t);
@@ -226,11 +226,34 @@ void main() {
     await t.run();
     expect(asked, [_files, _files], reason: 'its own page, not the one of the app');
 
-    await (await SharedPreferences.getInstance()).setString('storage_path', '${dir.path}/ok'.replaceAll(r'\', '/'));
+    await prefs.setString('storage_path', '${phone.root.path}/ok');
     await t.tap(find.text('RT Mode'));
     await t.run(_opening);
     await t.waitFor(_captureScreens);
     expect(_captureScreens, findsOneWidget);
+    await _close(t);
+  });
+
+  testWidgets('older parcels are sent to the tracker while Home is in front, not next to the camera', (t) async {
+    final phone = FakePhone.install()..connectTracker();
+    void order(String key) => File('${phone.orders.path}/$key/x_meta.json')
+      ..parent.createSync(recursive: true)
+      ..writeAsStringSync('{"remarks":"old"}');
+    order('402-1234567-1234567-RT');
+    FakePhone.android14();
+    await t.pumpWidget(MaterialApp(theme: buildRfTheme(), home: const HomeScreen()));
+    await t.run();
+    await t.tap(find.text('RT Mode'));
+    await t.run(_opening);
+    await t.waitFor(_captureScreens);
+    await t.run(const Duration(seconds: 12));
+    expect(_captureScreens, findsOneWidget);
+    expect(phone.trackedAs('parcel_record'), isEmpty);
+
+    Navigator.of(t.element(_captureScreens)).pop();
+    await t.run(const Duration(seconds: 7));
+    await t.waitUntil(() => phone.trackedAs('parcel_record').isNotEmpty);
+    expect(phone.trackedAs('parcel_record').single['order_id'], '402-1234567-1234567');
     await _close(t);
   });
 
@@ -271,10 +294,9 @@ void main() {
 
   group('storage folder that cannot be written', () {
     Future<void> openPk(WidgetTester t) async {
-      final dir = Directory.systemTemp.createTempSync('rf_blocked_');
-      addTearDown(() => dir.deleteSync(recursive: true));
-      final blocker = File('${dir.path}/not_a_folder')..writeAsStringSync('x');
-      FakePhone.install(prefs: {'storage_path': blocker.path.replaceAll(r'\', '/')});
+      final phone = FakePhone.install();
+      final blocker = File('${phone.root.path}/not_a_folder')..writeAsStringSync('x');
+      await (await SharedPreferences.getInstance()).setString('storage_path', blocker.path);
       FakePhone.android14();
       await _open(t);
       await t.tap(find.text('PK Mode'));

@@ -14,7 +14,9 @@ import 'local_gallery_screen.dart';
 import 'tour_dialog.dart';
 import '../models/capture_session.dart';
 import '../services/activity_log_service.dart';
+import '../services/analytics_service.dart';
 import '../services/local_storage_service.dart';
+import '../services/parcel_backfill.dart';
 import '../services/permission_service.dart';
 import '../services/update_service.dart';
 import '../utils/draft_sessions.dart';
@@ -55,6 +57,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   /// A save can end after its camera screen was left: count that as well.
   late final StreamSubscription<String> _filed;
 
+  /// Until all parcels from before [ParcelBackfill] are sent.
+  Timer? _backfill;
+  bool _sendingParcels = false;
+
   @override
   void initState() {
     super.initState();
@@ -74,10 +80,14 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       if (event == 1) unawaited(_openCapture(CaptureMode.pk));
       if (event == 2) unawaited(_openCapture(CaptureMode.rt));
     });
+    if (AnalyticsService.isOn) {
+      _backfill = Timer.periodic(const Duration(seconds: 5), (_) => unawaited(_sendOlderParcels()));
+    }
   }
 
   @override
   void dispose() {
+    _backfill?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     unawaited(_filed.cancel());
     VolumeButtonService().unregisterListener('home_screen');
@@ -118,6 +128,20 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     final swept = await storage.recoverOrphanVideos();
     unawaited(storage.clearOldShots());
     return swept;
+  }
+
+  /// Only while Home is in front: never next to a running camera.
+  Future<void> _sendOlderParcels() async {
+    if (_sendingParcels || !_isCurrent) return;
+    _sendingParcels = true;
+    try {
+      if (!await ParcelBackfill.sendNext()) _backfill?.cancel();
+    } catch (e) {
+      debugPrint('Older parcels not sent (non-fatal): $e');
+      _backfill?.cancel();
+    } finally {
+      _sendingParcels = false;
+    }
   }
 
   /// What became of recordings a crash left behind. False = nothing to say.

@@ -67,6 +67,7 @@ void main() {
       // The screen closes; whatever it still has to put away finishes.
       await t.pumpWidget(const SizedBox());
       await t.run(const Duration(seconds: 5));
+      await t.waitUntil(() => !LocalStorageService.recordingInFlight);
       unawaited(log.cancel()); // awaited it would never return under the fake clock
       expect(LocalStorageService.recordingInFlight, isFalse);
       expect(phone.camera.open, isEmpty, reason: 'every camera must be let go of');

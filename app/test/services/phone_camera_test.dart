@@ -232,9 +232,7 @@ void main() {
     unawaited(PhoneCamera.isFinished(f.path).then((v) => finished = v));
     await t.run(const Duration(seconds: 3));
     expect(finished, isNull);
-    for (var i = 0; i < 40 && finished == null; i++) {
-      await t.run();
-    }
+    await t.waitUntil(() => finished != null);
     expect(finished, isFalse, reason: 'nothing was written any more');
 
     // As long as the camera is at work it is given more time.
@@ -246,7 +244,7 @@ void main() {
     }
     expect(finished, isNull);
     f.writeAsBytesSync(sampleVideo(60000));
-    await t.run();
+    await t.waitUntil(() => finished != null);
     expect(finished, isTrue);
   });
 }

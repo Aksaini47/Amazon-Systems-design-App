@@ -147,6 +147,7 @@ class ActivityLogService {
   }
 
   /// Append one activity line. Fire-and-forget — never throws to callers.
+  /// [details] goes into the Firestore mirror only.
   static Future<void> log({
     required String event,
     CaptureMode? mode,
@@ -155,6 +156,7 @@ class ActivityLogService {
     String? qc,
     String? qcSub,
     Map<String, String>? extra,
+    Map<String, Object?>? details,
   }) async {
     // Cloud mirror — independent of the local-file write below, so a
     // Firestore hiccup (no network, etc.) never blocks or corrupts the
@@ -167,6 +169,7 @@ class ActivityLogService {
       qc: qc,
       qcSub: qcSub,
       extra: extra,
+      details: details,
       sessionId: sessionId,
     ));
 

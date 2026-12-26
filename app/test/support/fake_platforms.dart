@@ -28,6 +28,7 @@ import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:mobile_scanner/src/mobile_scanner_view_attributes.dart';
 import 'package:mobile_scanner/src/objects/start_options.dart';
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
+import 'package:repairfully_camera/services/analytics_service.dart';
 import 'package:repairfully_camera/services/local_storage_service.dart';
 import 'package:repairfully_camera/services/phone_camera.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -66,6 +67,24 @@ class FakePhone {
   /// Android takes this long to list a new file.
   Duration scanDelay = Duration.zero;
 
+  /// What arrived in the cloud tracker since [connectTracker].
+  final List<Map<String, Object?>> tracked = [];
+
+  /// Switches the cloud tracker on. [arrival]: how long an entry is on its way,
+  /// or an error when the server refuses it.
+  void connectTracker([Future<void> Function()? arrival]) {
+    AnalyticsService.testServer = (entry) async {
+      await arrival?.call();
+      tracked.add(entry);
+    };
+  }
+
+  /// The tracker's entries of one [event].
+  List<Map<String, Object?>> trackedAs(String event) => [
+        for (final e in tracked)
+          if (e['event'] == event) e,
+      ];
+
   Directory get orders => Directory('${storage.path}/orders');
   Directory get drafts => Directory('${storage.path}/drafts');
 
@@ -88,6 +107,7 @@ class FakePhone {
     PathProviderPlatform.instance = _FakePathProvider(phone);
     phone._mockChannels();
     addTearDown(() {
+      AnalyticsService.testServer = null;
       phone._unmockChannels();
       try {
         phone.root.deleteSync(recursive: true);
@@ -123,6 +143,8 @@ class FakePhone {
             return true;
           case 'freeBytes':
             return freeBytes;
+          case 'getAndroidId':
+            return 'fake-phone';
           case 'scanFile':
             if (scanDelay > Duration.zero) await Future<void>.delayed(scanDelay);
             return true;
@@ -210,11 +232,14 @@ extension PhonePump on WidgetTester {
     }
   }
 
-  /// Until [finder] finds something, for 10 s at most: how long the app's file
-  /// work takes is up to the PC.
-  Future<void> waitFor(Finder finder) async {
+  /// Until [finder] finds something, see [waitUntil].
+  Future<void> waitFor(Finder finder) => waitUntil(() => finder.evaluate().isNotEmpty);
+
+  /// Until [done], for 10 s at most: how long the app's file work takes is up
+  /// to the PC.
+  Future<void> waitUntil(bool Function() done) async {
     final waited = Stopwatch()..start();
-    while (finder.evaluate().isEmpty && waited.elapsed < const Duration(seconds: 10)) {
+    while (!done() && waited.elapsed < const Duration(seconds: 10)) {
       await run(const Duration(milliseconds: 100));
       if (waited.elapsedMilliseconds > 500) {
         await runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
